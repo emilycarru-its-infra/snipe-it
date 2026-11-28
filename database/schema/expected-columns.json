@@ -1207,9 +1207,11 @@
         "completed_at",
         "error",
         "fingerprint",
+        "flow",
         "id",
         "invoice_id",
         "invoice_key",
+        "lessor_id",
         "payload",
         "payload_digest",
         "recipients",
@@ -1221,7 +1223,8 @@
         "flow",
         "id",
         "invoice_id",
-        "invoice_key"
+        "invoice_key",
+        "lessor_id"
     ],
     "okay_to_pay_legacy_settlements": [
         "created_at",

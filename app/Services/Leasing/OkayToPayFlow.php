@@ -10,8 +10,8 @@ use App\Models\PurchaseOrder;
 use App\Models\Supplier;
 use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Who pays an invoice, and so who is told it is OK to pay.
@@ -55,7 +55,7 @@ final class OkayToPayFlow
     {
         $order ??= $invoice?->order;
 
-        return $invoice && self::isPurchase($order) && ! self::handled($invoice, $order)->where('flow', self::LEASE)->exists()
+        return $invoice && self::isPurchase($order) && ! self::records($invoice)->contains('flow', self::LEASE)
             ? self::purchase()
             : self::lease();
     }
@@ -85,66 +85,142 @@ final class OkayToPayFlow
     /**
      * Why an invoice may not be newly approved, or null if this has nothing
      * against it. Once either flow has handled it, or its vendor and number,
-     * every record must match who its order clearly says pays. An unclear
-     * order matches nothing, and records from both flows never agree. Does
-     * not depend on either flow's settings or the invoice's own status.
+     * every record must match who its order clearly says pays: the same flow
+     * and, on a lease, the same known lessor. An unclear order or an unknown
+     * lessor matches nothing. Does not depend on either flow's settings or
+     * the invoice's own status.
      */
     public static function approvalConflict(OrderInvoice $invoice): ?string
     {
-        $flows = self::handled($invoice, $invoice->order)->distinct()->pluck('flow');
-        if ($flows->isEmpty()) {
+        $records = self::records($invoice);
+        if ($records->isEmpty()) {
             return null;
         }
 
-        $payer = self::payerOf($invoice->order);
-        if ($flows->every(fn (string $flow) => $flow === $payer)) {
+        $flow = self::payerOf($invoice->order);
+        $lessorId = $flow === self::LEASE ? self::lessorIdOn($invoice->order) : 0;
+        if ($records->every(fn (OkayToPayFlowRecord $record) => $record->flow === $flow
+            && $record->lessor_id === $lessorId && ($flow === self::PURCHASE || $lessorId !== 0))) {
             return null;
         }
 
-        return trans('admin/purchase-orders/general.'.($payer === null && $flows->count() === 1
+        $unknown = $flow === null || $records->contains(fn (OkayToPayFlowRecord $record) => $record->flow === self::LEASE && $record->lessor_id === 0);
+
+        return trans('admin/purchase-orders/general.'.($unknown && $records->unique('flow')->count() === 1
             ? 'okp_reason_payer_unclear'
             : 'okp_reason_other_flow'));
     }
 
     /**
-     * Keep which flow handled this invoice, under its present identity. A
-     * flow never claims an invoice the other has already handled.
+     * Keep which flow handled this invoice, and for a lease the lessor on its
+     * order's schedule, under its present identity. Never added beside a
+     * record it disagrees with, and an unknown lessor never beside any.
      */
     public function remember(OrderInvoice $invoice): void
     {
-        if ($this->conflictsWith($invoice)) {
-            return;
-        }
+        // Looked up first, so the lock comes before the transaction's first
+        // ordinary read. See OkayToPayAcceptance::lockFacts().
+        $supplierId = $invoice->order?->supplier_id;
 
+        DB::transaction(function () use ($invoice, $supplierId) {
+            Supplier::whereKey($supplierId)->lockForUpdate()->first();
+            $lessorId = $this->lessorIdFor($invoice);
+
+            if ($this->conflictsWith($invoice)
+                || (! $this->forPurchases() && $lessorId === 0 && self::records($invoice)->isNotEmpty())) {
+                return;
+            }
+
+            self::add($invoice->getKey(), self::identityOf($invoice)[1], $this->key, $lessorId);
+        });
+    }
+
+    /** Adds a record unless that exact one exists. Never changes another. */
+    public static function add(int $invoiceId, ?string $key, string $flow, int $lessorId): void
+    {
         OkayToPayFlowRecord::query()->insertOrIgnore([
-            'invoice_id' => $invoice->getKey(),
-            'invoice_key' => (string) OkayToPayHistory::identityKey($invoice->order?->supplier_id, $invoice->invoice_number),
-            'flow' => $this->key,
+            'invoice_id' => $invoiceId,
+            'invoice_key' => (string) $key,
+            'flow' => $flow,
+            'lessor_id' => $lessorId,
             'created_at' => now(),
         ]);
     }
 
+    /** Copy an invoice's records to the vendor and number it has now. */
+    public static function follow(OrderInvoice $invoice): void
+    {
+        $key = self::identityOf($invoice)[1];
+        if ($key === null) {
+            return;
+        }
+
+        foreach (OkayToPayFlowRecord::where('invoice_id', $invoice->getKey())->get() as $record) {
+            self::add($record->invoice_id, $key, $record->flow, $record->lessor_id);
+        }
+    }
+
+    /** The lessor whose lease this order's schedule is on, or 0 if not known. */
+    public static function lessorIdOn(?Order $order): int
+    {
+        return (int) app(LessorGuard::class)->lessorForContract($order?->lease_schedule)?->id;
+    }
+
+    /** Who pays within this flow: the schedule's lessor, or 0 for a purchase. */
+    public function lessorIdFor(OrderInvoice $invoice): int
+    {
+        return $this->forPurchases() ? 0 : self::lessorIdOn($invoice->order);
+    }
+
     /**
-     * Whether the other flow has handled this invoice, or any invoice with
-     * the same vendor and number. Permanent: one payer may already have been
-     * told, so the other must never be.
+     * Whether this invoice, or any with the same vendor and number, has been
+     * handled for another payer: the other flow, another lessor, or a lessor
+     * nobody can name. Permanent, because one payer may already have been
+     * told. With no lessor on the order's own schedule there is none to
+     * compare, and the lease checks hold it for that instead.
      */
     public function conflictsWith(OrderInvoice $invoice): bool
     {
-        return self::handled($invoice, $invoice->order)->where('flow', '!=', $this->key)->exists();
+        $lessorId = $this->lessorIdFor($invoice);
+
+        return self::records($invoice)->contains(fn (OkayToPayFlowRecord $record) => $record->flow !== $this->key
+            || ($lessorId !== 0 && $record->lessor_id !== $lessorId));
     }
 
-    /** @return Builder<OkayToPayFlowRecord> */
-    private static function handled(OrderInvoice $invoice, ?Order $order): Builder
+    /**
+     * Every record for this invoice or its vendor and number, including those
+     * of invoices that only took that vendor or number after being handled.
+     *
+     * @return Collection<int, OkayToPayFlowRecord>
+     */
+    public static function records(OrderInvoice $invoice): Collection
     {
-        $key = OkayToPayHistory::identityKey($order?->supplier_id, $invoice->invoice_number);
+        [$ids, $key] = self::identityOf($invoice);
 
-        return OkayToPayFlowRecord::query()->where(function ($query) use ($invoice, $key) {
-            $query->where('invoice_id', $invoice->getKey() ?? 0);
-            if ($key !== null) {
-                $query->orWhere('invoice_key', $key);
-            }
-        });
+        return OkayToPayFlowRecord::query()
+            ->whereIn('invoice_id', $ids)
+            ->when($key !== null, fn ($query) => $query->orWhere('invoice_key', $key))
+            ->get();
+    }
+
+    /**
+     * The invoices that have this one's vendor and number now, itself
+     * included, and the key both are stored under (null if either is missing).
+     *
+     * @return array{array<int, int>, ?string}
+     */
+    public static function identityOf(OrderInvoice $invoice): array
+    {
+        $supplierId = Order::withTrashed()->whereKey($invoice->order_id)->value('supplier_id');
+        $key = OkayToPayHistory::identityKey($supplierId, $invoice->invoice_number);
+
+        $ids = $key === null ? collect() : DB::table('order_invoices')
+            ->join('orders', 'orders.id', '=', 'order_invoices.order_id')
+            ->where('orders.supplier_id', $supplierId)
+            ->whereRaw('LOWER(TRIM(order_invoices.invoice_number)) = ?', [mb_strtolower(trim($invoice->invoice_number))])
+            ->pluck('order_invoices.id');
+
+        return [$ids->push($invoice->getKey() ?? 0)->map(fn ($id) => (int) $id)->unique()->values()->all(), $key];
     }
 
     /**

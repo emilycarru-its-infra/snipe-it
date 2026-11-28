@@ -37,12 +37,13 @@ class InvoiceApproval
         return DB::transaction(function () use ($invoice, $actor, $changes, $approvedAt) {
             Order::whereKey($invoice->order_id)->lockForUpdate()->first();
             $invoice = OrderInvoice::whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+            // First, so every check below sees what is saved now.
+            $evidence = app(OkayToPayAcceptance::class);
+            $evidence->lockFacts($invoice);
             abort_unless(Company::isCurrentUserHasAccess($invoice->order), 404);
 
             $status = $changes['approval_status'];
             $okp = app(OkayToPay::class);
-            $evidence = app(OkayToPayAcceptance::class);
-            $evidence->lockFacts($invoice);
 
             // Before anything that depends on settings or on this row's own
             // OK to pay: approving it could have a second payer pay it. An

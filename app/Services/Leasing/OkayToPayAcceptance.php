@@ -68,12 +68,18 @@ class OkayToPayAcceptance
 
     public function lockFacts(OrderInvoice $invoice): void
     {
-        Order::whereKey($invoice->order_id)->lockForUpdate()->first();
+        $order = Order::whereKey($invoice->order_id)->lockForUpdate()->first();
+        // Any invoice with this vendor and number takes this same lock. It
+        // must come before the first ordinary read: MySQL fixes what those
+        // see at that point, so one made earlier would miss whatever the
+        // other request saved while this one waited.
+        Supplier::whereKey($order?->supplier_id)->lockForUpdate()->first();
+        app(LessorGuard::class)->forgetPrefixes();
+        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
         $lines = OrderItem::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
         $ids = $lines->where('item_type', Asset::class)->pluck('item_id')->filter()->unique()->sort()->values();
         Asset::withTrashed()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
         OrderShipment::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
-        $order = $invoice->order()->first();
         $flow = OkayToPayFlow::for($invoice, $order);
         $lessor = $flow->lessor();
         if ($flow->forPurchases()) {
