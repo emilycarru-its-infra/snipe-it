@@ -237,6 +237,26 @@ class LessorGuard
             ->all();
     }
 
+    /**
+     * The addresses outside the university, lessors included. Anything that
+     * is not one plain address counts as outside.
+     *
+     * @param  array<int, string>  $addresses
+     * @return array<int, string>
+     */
+    public function externalRecipients(array $addresses): array
+    {
+        $internal = $this->internalDomains();
+
+        return collect($addresses)
+            ->map(fn ($address) => trim((string) $address))
+            ->filter()
+            ->reject(fn ($address) => filter_var($address, FILTER_VALIDATE_EMAIL) !== false
+                && in_array(self::domainOf($address), $internal, true))
+            ->values()
+            ->all();
+    }
+
     private static function domainOf(?string $address): ?string
     {
         $address = strtolower(trim((string) $address));

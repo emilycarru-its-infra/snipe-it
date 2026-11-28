@@ -5,6 +5,7 @@ namespace App\Mail;
 use App\Models\Asset;
 use App\Models\OrderInvoice;
 use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayFlow;
 use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailables\Address;
 use Illuminate\Mail\Mailables\Attachment;
@@ -13,10 +14,11 @@ use Illuminate\Mail\Mailables\Envelope;
 use Illuminate\Queue\SerializesModels;
 
 /**
- * Our "OK to pay" to the lessor for one vendor invoice on a lease schedule —
- * the reply the lessor's approval letter asks for, sent before it has to ask.
- * Lists what was billed so the lessor can match it to the invoice it holds,
- * and attaches the same lines as a CSV for their own reconciliation.
+ * Our "OK to pay" for one vendor invoice, to whoever pays it: the lessor for
+ * one on a lease schedule, before its approval letter has to ask, or our own
+ * accounts payable for a purchase, named by purchase order. Lists what was
+ * billed so it can be matched to the invoice they hold, and attaches the same
+ * lines as a CSV for their own reconciliation.
  * OkayToPay decides when it goes and addresses it.
  */
 class OkayToPayMail extends BaseMailable
@@ -25,9 +27,12 @@ class OkayToPayMail extends BaseMailable
 
     public OrderInvoice $invoice;
 
-    public function __construct(OrderInvoice $invoice, public readonly bool $sample = false)
+    protected OkayToPayFlow $flow;
+
+    public function __construct(OrderInvoice $invoice, public readonly bool $sample = false, ?OkayToPayFlow $flow = null)
     {
         $this->invoice = $invoice->loadMissing(['order.supplier', 'items.item']);
+        $this->flow = $flow ?? OkayToPayFlow::for($this->invoice);
     }
 
     protected ?string $frozenHtml = null;
@@ -61,7 +66,7 @@ class OkayToPayMail extends BaseMailable
         return new Envelope(
             from: $from,
             replyTo: [$from],
-            subject: ($this->sample ? trans('admin/purchase-orders/general.okp_test_prefix').' ' : '').$this->overriddenSubject(OkayToPay::KEY, trans('mail.okay_to_pay_subject', $this->subjectVars())),
+            subject: ($this->sample ? trans('admin/purchase-orders/general.okp_test_prefix').' ' : '').$this->overriddenSubject($this->flow->key, trans($this->flow->forPurchases() ? 'mail.okay_to_pay_purchase_subject' : 'mail.okay_to_pay_subject', $this->subjectVars())),
         );
     }
 
@@ -74,7 +79,7 @@ class OkayToPayMail extends BaseMailable
 
         return $this->sample
             ? new Content(markdown: 'notifications.markdown.okay-to-pay', with: $data)
-            : $this->bodyContent(OkayToPay::KEY, 'notifications.markdown.okay-to-pay', $data);
+            : $this->bodyContent($this->flow->key, 'notifications.markdown.okay-to-pay', $data);
     }
 
     protected function viewData(): array
@@ -87,6 +92,8 @@ class OkayToPayMail extends BaseMailable
             'order' => $order,
             'supplier' => $order?->supplier,
             'schedule' => $order?->lease_schedule,
+            'purchase' => $this->flow->forPurchases(),
+            'purchase_order' => $this->purchaseOrderNumber(),
             'lines' => $this->lines(),
             'amounts' => [
                 'subtotal' => OkayToPay::money($this->invoice->subtotal),
@@ -112,7 +119,8 @@ class OkayToPayMail extends BaseMailable
     }
 
     /**
-     * The billed lines as one row each, with the invoice, schedule and order
+     * The billed lines as one row each, with the invoice, order and schedule
+     * (the purchase order, on a purchase)
      * repeated on every row so the file stands on its own once it is imported.
      */
     public function csv(): string
@@ -124,7 +132,7 @@ class OkayToPayMail extends BaseMailable
         $out = fopen('php://temp', 'r+');
 
         fputcsv($out, [
-            'Invoice', 'Invoice Date', 'Vendor', 'Equipment Schedule', 'Order',
+            'Invoice', 'Invoice Date', 'Vendor', $this->flow->forPurchases() ? 'Purchase Order' : 'Equipment Schedule', 'Order',
             'Asset Tag', 'Serial', 'Manufacturer', 'Model', 'Model Number', 'Description',
             'Quantity', 'Unit Cost', 'Soft Cost', 'Line Total',
         ], escape: '');
@@ -136,7 +144,7 @@ class OkayToPayMail extends BaseMailable
                 self::cell($this->invoice->invoice_number),
                 optional($this->invoice->invoice_date)->toDateString(),
                 self::cell($order?->supplier?->name),
-                self::cell($order?->lease_schedule),
+                self::cell($this->flow->forPurchases() ? $this->purchaseOrderNumber() : $order?->lease_schedule),
                 self::cell($order?->order_number),
                 self::cell($asset?->asset_tag),
                 self::cell($asset?->serial),
@@ -175,7 +183,7 @@ class OkayToPayMail extends BaseMailable
 
     /**
      * A text cell that a spreadsheet will not read as a formula. The lines
-     * come from the vendor's invoice and the file is opened by the lessor, so
+     * come from the vendor's invoice and someone else opens the file, so
      * a description starting with "=" must stay text on their side.
      */
     private static function cell(mixed $value): string
@@ -183,6 +191,12 @@ class OkayToPayMail extends BaseMailable
         $value = (string) $value;
 
         return preg_match('/^[=+\-@\t\r]/', $value) ? "'".$value : $value;
+    }
+
+    /** Null on a lease, where the schedule is the reference instead. */
+    protected function purchaseOrderNumber(): ?string
+    {
+        return $this->flow->forPurchases() ? OkayToPayFlow::purchaseOrderFor($this->invoice)?->po_number : null;
     }
 
     /** @return array<string, string> */
@@ -194,20 +208,21 @@ class OkayToPayMail extends BaseMailable
             'supplier' => $order->supplier->name ?? '',
             'invoice' => $this->invoice->invoice_number,
             'schedule' => (string) ($order->lease_schedule ?? ''),
+            'purchase_order' => (string) $this->purchaseOrderNumber(),
             'total' => OkayToPay::money($this->invoice->total),
         ];
     }
 
     /**
-     * The lessor knows its approver by name, so this can come from a person
+     * Whoever pays knows its approver by name, so this can come from a person
      * rather than the app's service address; unset, it falls back to that.
      */
     protected function fromAddress(): Address
     {
-        $address = (string) OkayToPay::setting('from_address');
+        $address = (string) $this->flow->setting('from_address');
 
         return filled($address)
-            ? new Address($address, (string) OkayToPay::setting('from_name') ?: null)
+            ? new Address($address, (string) $this->flow->setting('from_name') ?: null)
             : new Address(config('mail.from.address'), config('mail.from.name'));
     }
 }

@@ -1,0 +1,871 @@
+<?php
+
+namespace Tests\Feature\Leasing;
+
+use App\Mail\BaseMailable;
+use App\Mail\EmailDelivery;
+use App\Mail\EmailRegistry;
+use App\Mail\EmailTemplateWriter;
+use App\Mail\OkayToPayBatchMail;
+use App\Mail\OkayToPayMail;
+use App\Models\Asset;
+use App\Models\EmailTemplate;
+use App\Models\OkayToPayDelivery;
+use App\Models\OkayToPayFlowRecord;
+use App\Models\Order;
+use App\Models\OrderInvoice;
+use App\Models\PurchaseOrder;
+use App\Models\Statuslabel;
+use App\Models\Supplier;
+use App\Models\User;
+use App\Services\InvoiceApproval;
+use App\Services\Leasing\LessorGuard;
+use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayAcceptance;
+use App\Services\Leasing\OkayToPayFlow;
+use Illuminate\Mail\MailManager;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\Mailer\Transport\TransportInterface;
+use Tests\TestCase;
+
+/**
+ * A purchase invoice gets the same checks as a lease invoice, but its OK to
+ * pay goes to our own accounts payable: never to a lessor, never outside, and
+ * never with the lease email's settings.
+ */
+class OkayToPayPurchaseTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        Mail::fake();
+        config([
+            'leasing.okp_mode' => 'auto',
+            'leasing.okp_review_hours' => 0,
+            'leasing.okp_invoices_from' => '2026-09-01',
+            'leasing.okp_to' => 'lessor@lessor.test',
+            'leasing.okp_cc' => 'rep@lessor.test',
+            'leasing.okp_from_address' => 'lease-approver@example.test',
+            'leasing.okp_lessor' => 'Lessor One',
+            'leasing.purchase_okp_mode' => 'auto',
+            'leasing.purchase_okp_review_hours' => 0,
+            'leasing.purchase_okp_invoices_from' => '2026-09-10',
+            'leasing.purchase_okp_to' => 'payables@example.test',
+            'leasing.purchase_okp_cc' => 'team@example.test',
+            'leasing.purchase_okp_from_address' => 'buyer@example.test',
+            'leasing.purchase_okp_from_name' => 'The Buyer',
+            'leasing.internal_domains' => 'example.test',
+            'ecu.teams.post_card_url' => '',
+        ]);
+
+        $lessor = Supplier::factory()->create(['name' => 'Lessor One', 'email' => 'lessor@lessor.test']);
+        Asset::factory()->create(['lease_contract_id' => '700100-001', 'lessor_id' => $lessor->id]);
+    }
+
+    private function order(array $overrides = []): Order
+    {
+        return Order::factory()->create(array_merge([
+            'order_number' => 'ORD-BUY-1',
+            'status' => 'ordered',
+            'funding_account' => 'purchase_admin',
+            'lease_schedule' => null,
+            'quote_total' => 10000.00,
+            'quote_confirmed_at' => now(),
+            'supplier_id' => Supplier::factory()->create()->id,
+            'purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-1'])->id,
+        ], $overrides));
+    }
+
+    private function ingest(Order $order, string $number = 'INV-BUY-1', string $date = '2026-09-10', ?Asset $asset = null, array $invoice = []): OrderInvoice
+    {
+        $asset ??= Asset::factory()->create();
+
+        $this->actingAsForApi(User::factory()->superuser()->create())
+            ->postJson(route('api.orders.ingest'), [
+                'order_number' => $order->order_number,
+                'invoice' => array_merge([
+                    'invoice_number' => $number,
+                    'invoice_date' => $date,
+                    'subtotal' => 100,
+                    'tax_gst' => 5,
+                    'tax_pst' => 0,
+                    'shipping' => 0,
+                    'total' => 105,
+                ], $invoice),
+                'items' => [[
+                    'asset_id' => $asset->id,
+                    'description' => 'Test laptop',
+                    'quantity' => 1,
+                    'unit_cost' => 100,
+                    'warranty_cost' => 0,
+                ]],
+            ])->assertOk();
+
+        return OrderInvoice::where('invoice_number', $number)->firstOrFail();
+    }
+
+    private function accept(OrderInvoice $invoice): OrderInvoice
+    {
+        $evidence = app(OkayToPayAcceptance::class);
+        $evidence->record($invoice, User::factory()->superuser()->create(), [
+            'decision' => 'accept',
+            'fingerprint' => $evidence->fingerprint($invoice),
+            'expected_acceptance_id' => $evidence->latest($invoice)?->id,
+            'received_in_full' => true,
+            'satisfactory' => true,
+            'receipt_reference' => 'Receiving record TEST-RECEIPT',
+            'acceptance_reference' => 'Inspection record TEST-CHECK',
+        ]);
+
+        return $invoice->refresh();
+    }
+
+    private function dispatchDue(): int
+    {
+        $this->travel(1)->seconds();
+
+        return app(OkayToPay::class)->dispatchDue()['sent'];
+    }
+
+    public function test_auto_with_no_wait_sends_to_accounts_payable_only_after_acceptance(): void
+    {
+        $invoice = $this->ingest($this->order());
+
+        $this->assertSame(OkayToPay::HELD, $invoice->okp_status);
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+
+        $this->assertSame(OkayToPay::QUEUED, $this->accept($invoice)->okp_status);
+        $this->assertSame(1, $this->dispatchDue());
+        $this->assertSame(0, $this->dispatchDue());
+
+        Mail::assertSentCount(1);
+        Mail::assertSent(OkayToPayMail::class, function (OkayToPayMail $mail) {
+            $this->assertTrue($mail->hasTo('payables@example.test'));
+            $this->assertTrue($mail->hasCc('team@example.test'));
+            $this->assertFalse($mail->hasTo('lessor@lessor.test'));
+            $this->assertFalse($mail->hasCc('rep@lessor.test'));
+            $this->assertSame('buyer@example.test', $mail->envelope()->from->address);
+
+            return true;
+        });
+        $this->assertSame('payables@example.test', $invoice->refresh()->okp_sent_to);
+        $this->assertSame('approved', $invoice->approval_status);
+    }
+
+    public function test_the_email_and_csv_name_the_purchase_order_and_no_lease(): void
+    {
+        $mail = new OkayToPayMail($this->ingest($this->order()));
+        $payload = $mail->freeze();
+
+        foreach (['subject', 'html', 'csv'] as $part) {
+            $this->assertStringContainsString('PO-TEST-1', $payload[$part]);
+            $this->assertStringNotContainsStringIgnoringCase('schedule', $payload[$part]);
+            $this->assertStringNotContainsStringIgnoringCase('lessor', $payload[$part]);
+        }
+        $this->assertStringStartsWith('Invoice,"Invoice Date",Vendor,"Purchase Order",Order,', $payload['csv']);
+    }
+
+    public function test_an_invoice_charged_to_its_own_purchase_order_names_that_one(): void
+    {
+        $invoice = $this->ingest($this->order());
+        $invoice->update(['purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-2'])->id]);
+
+        $subject = (new OkayToPayMail($invoice->fresh()))->envelope()->subject;
+        $this->assertStringContainsString('PO-TEST-2', $subject);
+        $this->assertStringNotContainsString('PO-TEST-1', $subject);
+    }
+
+    public function test_the_lease_email_and_csv_are_unchanged(): void
+    {
+        $order = $this->order(['funding_account' => 'lease_admin', 'lease_schedule' => '700100-009']);
+        $invoice = $this->accept($this->ingest($order));
+
+        $this->assertArrayNotHasKey('purchase_order', app(OkayToPayAcceptance::class)->snapshot($invoice));
+        $this->assertSame(1, $this->dispatchDue());
+        Mail::assertSent(OkayToPayMail::class, function (OkayToPayMail $mail) {
+            $this->assertTrue($mail->hasTo('lessor@lessor.test'));
+            $this->assertFalse($mail->hasTo('payables@example.test'));
+            $this->assertFalse($mail->hasCc('team@example.test'));
+            $this->assertStringStartsWith('Invoice,"Invoice Date",Vendor,"Equipment Schedule",Order,', $mail->csv());
+            $this->assertStringContainsString('Equipment Schedule 700100-009', $mail->render());
+            $this->assertStringNotContainsString('PO-TEST-1', $mail->envelope()->subject);
+
+            return true;
+        });
+    }
+
+    /** @return array<string, array{array<string, ?string>}> */
+    public static function ordersThatAreNotPurchases(): array
+    {
+        return [
+            'blank account' => [['funding_account' => null]],
+            'unknown account' => [['funding_account' => 'made_up']],
+            'lease account with no schedule' => [['funding_account' => 'lease_admin']],
+            'purchase account on a schedule' => [['lease_schedule' => '700100-009']],
+        ];
+    }
+
+    #[DataProvider('ordersThatAreNotPurchases')]
+    public function test_an_order_that_is_not_clearly_a_purchase_is_left_alone(array $overrides): void
+    {
+        $order = $this->order($overrides);
+        $invoice = $this->ingest($order);
+
+        $this->assertFalse(OkayToPayFlow::isPurchase($order));
+        $this->assertFalse(app(OkayToPay::class)->applies($invoice));
+        $this->assertNull($invoice->okp_status);
+    }
+
+    public function test_an_account_set_up_for_the_lessors_flow_is_never_a_purchase(): void
+    {
+        config(['leasing.okp_funding_accounts' => ['lease_admin', 'purchase_admin']]);
+
+        $this->assertFalse(OkayToPayFlow::isPurchase($this->order()));
+    }
+
+    public function test_adjustments_never_qualify(): void
+    {
+        $invoice = $this->ingest($this->order());
+
+        foreach (OrderInvoice::ADJUSTMENT_TYPES as $type) {
+            $invoice->invoice_type = $type;
+            $this->assertFalse(app(OkayToPay::class)->applies($invoice), $type);
+        }
+    }
+
+    public function test_the_code_default_is_off(): void
+    {
+        $defaults = require config_path('leasing.php');
+
+        $this->assertSame('off', $defaults['purchase_okp_mode']);
+        $this->assertSame('', $defaults['purchase_okp_invoices_from']);
+        $this->assertSame('', $defaults['purchase_okp_to']);
+        $this->assertFalse($defaults['purchase_okp_group_by_order']);
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function settingsThatMeanNothingIsEligible(): array
+    {
+        return [
+            'off' => ['leasing.purchase_okp_mode', 'off'],
+            'no cutoff' => ['leasing.purchase_okp_invoices_from', ''],
+        ];
+    }
+
+    #[DataProvider('settingsThatMeanNothingIsEligible')]
+    public function test_without_a_required_setting_ordinary_approval_still_works(string $name, string $value): void
+    {
+        config([$name => $value]);
+        $invoice = $this->ingest($this->order());
+
+        $this->assertNull($invoice->okp_status);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+
+        $this->assertSame('approved', $invoice->refresh()->approval_status);
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+    }
+
+    public function test_each_flow_has_its_own_switch(): void
+    {
+        config(['leasing.okp_mode' => 'off']);
+        $purchase = $this->accept($this->ingest($this->order()));
+        $lease = $this->ingest($this->order([
+            'order_number' => 'ORD-LEASE-1', 'funding_account' => 'lease_admin', 'lease_schedule' => '700100-009',
+        ]), 'INV-LEASE-1');
+
+        $this->assertSame(1, $this->dispatchDue());
+        $this->assertSame(OkayToPay::SENT, $purchase->refresh()->okp_status);
+        $this->assertNull($lease->okp_status);
+
+        $later = $this->accept($this->ingest($purchase->order, 'INV-BUY-2'));
+        config(['leasing.okp_mode' => 'auto', 'leasing.purchase_okp_mode' => 'off']);
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::QUEUED, $later->refresh()->okp_status);
+    }
+
+    public function test_the_cutoff_day_is_in_and_the_day_before_stays_out_when_sent_again(): void
+    {
+        $order = $this->order();
+        $asset = Asset::factory()->create();
+
+        $this->assertNull($this->ingest($order, 'INV-BEFORE', '2026-09-09', $asset)->okp_status);
+        $this->assertNull($this->ingest($order, 'INV-BEFORE', '2026-09-09', $asset)->okp_status);
+        $this->assertSame(OkayToPay::HELD, $this->ingest($order, 'INV-ON', '2026-09-10')->okp_status);
+    }
+
+    public function test_an_invoice_that_arrived_before_switch_on_waits_for_a_trigger(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $order = $this->order();
+        $asset = Asset::factory()->create();
+        $this->ingest($order, 'INV-EARLY', '2026-09-10', $asset);
+
+        config(['leasing.purchase_okp_mode' => 'auto']);
+        $this->dispatchDue();
+        $this->assertNull(OrderInvoice::where('invoice_number', 'INV-EARLY')->first()->okp_status);
+
+        $this->assertSame(OkayToPay::HELD, $this->ingest($order, 'INV-EARLY', '2026-09-10', $asset)->okp_status);
+    }
+
+    public function test_an_invoice_approved_before_switch_on_is_never_authorized(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $order = $this->order();
+        $asset = Asset::factory()->create();
+        $invoice = $this->ingest($order, 'INV-OLD', '2026-09-10', $asset);
+        $invoice->update(['approval_status' => 'approved']);
+
+        config(['leasing.purchase_okp_mode' => 'auto']);
+        $this->assertNull($this->ingest($order, 'INV-OLD', '2026-09-10', $asset)->okp_status);
+
+        $invoice->refresh()->update(['approval_status' => 'pending']);
+        $this->ingest($order, 'INV-OLD', '2026-09-10', $asset);
+        $this->expectException(ValidationException::class);
+        $this->accept($invoice->refresh());
+    }
+
+    public function test_inventory_receipt_follows_the_purchase_setting_not_the_lease_one(): void
+    {
+        config(['leasing.okp_acceptance_mode' => 'explicit', 'leasing.purchase_okp_acceptance_mode' => 'inventory']);
+        $ordered = Statuslabel::factory()->pending()->create(['name' => 'New (Ordered)']);
+        $received = Statuslabel::factory()->pending()->create(['name' => 'New (Inventoried)']);
+        $bought = Asset::factory()->create(['status_id' => $ordered->id]);
+        $leased = Asset::factory()->create(['status_id' => $ordered->id]);
+        $purchase = $this->ingest($this->order(), asset: $bought);
+        $lease = $this->ingest($this->order([
+            'order_number' => 'ORD-LEASE-1', 'funding_account' => 'lease_admin', 'lease_schedule' => '700100-009',
+        ]), 'INV-LEASE-1', asset: $leased);
+
+        $this->actingAs(User::factory()->superuser()->create(), 'web');
+        $bought->update(['status_id' => $received->id]);
+        $leased->update(['status_id' => $received->id]);
+        app(OkayToPay::class)->consider($purchase->refresh());
+        app(OkayToPay::class)->consider($lease->refresh());
+
+        $this->assertSame(OkayToPay::QUEUED, $purchase->refresh()->okp_status);
+        $this->assertSame(OkayToPay::HELD, $lease->refresh()->okp_status);
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    public function test_grouping_shares_one_email_per_purchase_order(): void
+    {
+        config(['leasing.purchase_okp_group_by_order' => true, 'leasing.okp_group_by_order' => false]);
+        $order = $this->order();
+        $first = $this->ingest($order, 'INV-A');
+        $second = $this->ingest($order, 'INV-B');
+        $third = $this->ingest($order, 'INV-C');
+        $third->update(['purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-2'])->id]);
+        foreach ([$first, $second, $third] as $invoice) {
+            $this->accept($invoice->refresh());
+        }
+
+        $this->assertSame(3, $this->dispatchDue());
+        Mail::assertSentCount(2);
+        Mail::assertSent(OkayToPayBatchMail::class, function (OkayToPayBatchMail $mail) {
+            $this->assertTrue($mail->hasTo('payables@example.test'));
+            $this->assertStringContainsString('PO PO-TEST-1', $mail->envelope()->subject);
+            $html = $mail->render();
+            $this->assertStringContainsString('Invoice INV-A on purchase order PO-TEST-1', $html);
+            $this->assertStringContainsString('Invoice INV-B on purchase order PO-TEST-1', $html);
+            $this->assertStringContainsString('$210.00', $html);
+            $this->assertStringNotContainsString('INV-C', $html);
+            $this->assertStringNotContainsStringIgnoringCase('schedule', $html);
+            $rows = array_map(fn ($row) => str_getcsv($row, escape: ''), explode("\n", trim($mail->csv())));
+            $this->assertSame(['Purchase Order', 'PO-TEST-1', 'PO-TEST-1'], array_column($rows, 3));
+
+            return true;
+        });
+        Mail::assertSent(OkayToPayMail::class, fn (OkayToPayMail $mail) => get_class($mail) === OkayToPayMail::class
+            && str_contains($mail->envelope()->subject, 'PO-TEST-2') && str_contains($mail->render(), 'INV-C'));
+        $this->assertSame(3, OkayToPayDelivery::where('status', OkayToPay::SENT)->count());
+
+        $this->expectException(\InvalidArgumentException::class);
+        new OkayToPayBatchMail(collect([$first->fresh(), $third->fresh()]));
+    }
+
+    public function test_the_vendor_order_number_never_stands_in_for_a_purchase_order(): void
+    {
+        $invoice = $this->ingest($this->order(['purchase_order_id' => null, 'vendor_order_number' => 'VENDOR-1']));
+
+        $this->assertSame(OkayToPay::HELD, $invoice->okp_status);
+        $this->assertStringContainsString('needs a purchase order number', implode(' ', $invoice->okp_reasons));
+    }
+
+    public function test_a_repost_without_a_purchase_order_keeps_a_purchase_invoices_own(): void
+    {
+        $own = PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-2'])->id;
+        $asset = Asset::factory()->create();
+
+        foreach ([[self::AS_PURCHASE, $own], [self::AS_LEASE, null]] as $i => [$funding, $expected]) {
+            $order = $this->order($funding + ['order_number' => 'ORD-REPOST-'.$i]);
+            $this->ingest($order, 'INV-REPOST-'.$i, asset: $asset)->update(['purchase_order_id' => $own]);
+            $this->assertEquals($expected, $this->ingest($order, 'INV-REPOST-'.$i, asset: $asset)->purchase_order_id);
+        }
+    }
+
+    public function test_with_nobody_to_tell_the_invoice_is_held_and_says_so(): void
+    {
+        config(['leasing.purchase_okp_to' => '']);
+        $invoice = $this->ingest($this->order());
+
+        $this->assertSame([], OkayToPayFlow::purchase()->recipients());
+        $this->assertSame(OkayToPay::HELD, $invoice->okp_status);
+        $this->assertStringContainsString('no recipient is configured', implode(' ', $invoice->okp_reasons));
+
+        config(['leasing.purchase_okp_cc' => '']);
+        $this->assertSame([], OkayToPayFlow::purchase()->cc());
+    }
+
+    public function test_an_email_declared_with_no_lessor_is_internal_only_when_saved(): void
+    {
+        $this->assertSame(['rep@lessor.test'], EmailTemplateWriter::foreignForLessor(
+            ['lessor' => fn () => null],
+            'sample.key',
+            ['recipients' => 'ok@example.test', 'cc' => 'rep@lessor.test'],
+            new EmailTemplate(['key' => 'sample.key']),
+        ));
+    }
+
+    public function test_lease_grouping_does_not_group_purchases(): void
+    {
+        config(['leasing.purchase_okp_group_by_order' => false, 'leasing.okp_group_by_order' => true]);
+        $order = $this->order();
+        $first = $this->ingest($order, 'INV-A');
+        $second = $this->ingest($order, 'INV-B');
+        $this->accept($first);
+        $this->accept($second->refresh());
+
+        $this->assertSame(2, $this->dispatchDue());
+        Mail::assertSentCount(2);
+        Mail::assertNotSent(OkayToPayBatchMail::class);
+    }
+
+    public function test_settings_refuse_every_outside_address_including_a_lessors(): void
+    {
+        $this->actingAs(User::factory()->superuser()->create());
+
+        foreach (['recipients', 'cc'] as $field) {
+            foreach (['lessor@lessor.test', 'someone@outside.test', 'someone@sub.example.test'] as $address) {
+                $this->post(route('settings.emails.save'), ['key' => OkayToPayFlow::PURCHASE, $field => [$address]])
+                    ->assertSessionHasErrors('cc');
+            }
+        }
+        $this->assertNull(EmailTemplate::forKey(OkayToPayFlow::PURCHASE));
+
+        $this->post(route('settings.emails.save'), [
+            'key' => OkayToPayFlow::PURCHASE, 'recipients' => ['other@example.test'], 'options' => ['mode' => 'review'],
+        ])->assertSessionHasNoErrors();
+        $this->assertSame(['other@example.test'], OkayToPayFlow::purchase()->recipients());
+        $this->assertSame('review', OkayToPayFlow::purchase()->mode());
+        $this->assertSame(['lessor@lessor.test'], OkayToPayFlow::lease()->recipients());
+        $this->assertSame('auto', OkayToPayFlow::lease()->mode());
+    }
+
+    public function test_the_settings_api_refuses_outside_addresses_too(): void
+    {
+        $this->actingAsForApi(User::factory()->superuser()->create())
+            ->patchJson(route('api.settings.emails.update', OkayToPayFlow::PURCHASE), ['cc' => ['lessor@lessor.test']])
+            ->assertJsonPath('status', 'error');
+        $this->assertNull(EmailTemplate::forKey(OkayToPayFlow::PURCHASE));
+
+        $this->patchJson(route('api.settings.emails.update', OkayToPayFlow::PURCHASE), ['cc' => ['other@example.test']])
+            ->assertJsonPath('status', 'success');
+        $this->assertSame(['other@example.test'], OkayToPayFlow::purchase()->cc());
+    }
+
+    public function test_only_a_plain_internal_address_counts_as_internal(): void
+    {
+        $this->assertSame(
+            ['a@outside.test;b@example.test', 'example.test', 'a@example.test.outside.test'],
+            app(LessorGuard::class)->externalRecipients([
+                'ok@example.test', 'OK@EXAMPLE.TEST', 'a@outside.test;b@example.test', 'example.test', 'a@example.test.outside.test',
+            ]),
+        );
+    }
+
+    /** @return array<string, array{string}> */
+    public static function recipientSettings(): array
+    {
+        return ['to' => ['leasing.purchase_okp_to'], 'cc' => ['leasing.purchase_okp_cc']];
+    }
+
+    #[DataProvider('recipientSettings')]
+    public function test_an_outside_default_address_holds_the_send(string $setting): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        config([$setting => 'lessor@lessor.test']);
+
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        $this->assertStringContainsString('lessor@lessor.test', implode(' ', $invoice->okp_reasons));
+        $this->assertSame(0, OkayToPayDelivery::count());
+        Mail::assertNothingSent();
+    }
+
+    public function test_an_address_that_stops_being_internal_after_the_claim_blocks_the_handoff(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        OkayToPayDelivery::created(fn () => config(['leasing.internal_domains' => 'elsewhere.test']));
+
+        try {
+            $this->assertSame(0, $this->dispatchDue());
+            Mail::assertNothingSent();
+            $delivery = OkayToPayDelivery::where('invoice_id', $invoice->id)->firstOrFail();
+            $this->assertSame('blocked', $delivery->status);
+            $this->assertStringContainsString('payables@example.test', $delivery->error);
+        } finally {
+            OkayToPayDelivery::flushEventListeners();
+        }
+    }
+
+    public function test_the_sample_is_marked_and_only_goes_to_its_sender(): void
+    {
+        $actor = User::factory()->superuser()->create(['email' => 'reviewer@example.test']);
+        EmailTemplate::create(['key' => OkayToPayFlow::PURCHASE, 'subject' => 'Custom', 'body' => 'Custom body']);
+        BaseMailable::flushSubjectCache();
+
+        $sample = EmailRegistry::makeMailable(OkayToPayFlow::PURCHASE);
+        $this->assertStringContainsString('NOT PAYMENT AUTHORIZATION', $sample->envelope()->subject);
+        $this->assertStringContainsString('NOT PAYMENT AUTHORIZATION', $sample->render());
+        $this->assertStringContainsString('Purchase Order', $sample->csv());
+        $this->assertFalse(EmailDelivery::isRoutable(EmailRegistry::find(OkayToPayFlow::PURCHASE)));
+
+        $this->actingAsForApi($actor)
+            ->postJson(route('api.settings.emails.test', OkayToPayFlow::PURCHASE), ['to' => 'payables@example.test'])
+            ->assertStatus(409);
+        Mail::assertNothingSent();
+    }
+
+    private const AS_PURCHASE = ['funding_account' => 'purchase_admin', 'lease_schedule' => null];
+
+    private const AS_LEASE = ['funding_account' => 'lease_admin', 'lease_schedule' => '700100-009'];
+
+    /** @return array<string, array{array<string, ?string>, array<string, ?string>, string}> */
+    public static function reclassifications(): array
+    {
+        $cases = [];
+        foreach (['purchase to lease' => [self::AS_PURCHASE, self::AS_LEASE], 'lease to purchase' => [self::AS_LEASE, self::AS_PURCHASE]] as $name => [$from, $to]) {
+            foreach (['queued', 'claimed', 'sent', 'approved'] as $stage) {
+                $cases["$name, $stage"] = [$from, $to, $stage];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @param  array<string, ?string>  $from
+     * @param  array<string, ?string>  $to
+     */
+    #[DataProvider('reclassifications')]
+    public function test_a_reclassified_invoice_never_reaches_the_other_payer(array $from, array $to, string $stage): void
+    {
+        $order = $this->order($from);
+        $asset = Asset::factory()->create();
+        $invoice = $this->accept($this->ingest($order, asset: $asset));
+
+        if ($stage === 'claimed') {
+            $this->failTransport();
+            $this->assertSame(0, $this->dispatchDue());
+            $this->assertSame(OkayToPay::UNCERTAIN, $invoice->refresh()->okp_status);
+            Mail::fake();
+        } elseif ($stage === 'sent') {
+            $this->assertSame(1, $this->dispatchDue());
+            Mail::fake();
+        } elseif ($stage === 'approved') {
+            $actor = User::factory()->superuser()->create();
+            $this->actingAs($actor);
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        }
+
+        $flows = OkayToPayFlowRecord::pluck('flow')->all();
+        $order->refresh()->update($to);
+        $this->ingest($order, asset: $asset);
+        try {
+            $this->accept($invoice->refresh());
+            $this->fail('A reclassified invoice must not gain fresh acceptance');
+        } catch (ValidationException) {
+            $this->assertSame($flows, OkayToPayFlowRecord::pluck('flow')->all());
+        }
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertFalse(app(OkayToPay::class)->send($invoice->refresh()));
+        Mail::assertNothingSent();
+    }
+
+    /**
+     * @param  array<string, ?string>  $from
+     * @param  array<string, ?string>  $to
+     */
+    #[DataProvider('reclassifications')]
+    public function test_the_same_vendor_invoice_number_never_reaches_the_other_payer(array $from, array $to, string $stage): void
+    {
+        $order = $this->order($from);
+        $invoice = $this->accept($this->ingest($order));
+        if ($stage === 'claimed') {
+            $this->failTransport();
+            $this->dispatchDue();
+        } elseif ($stage === 'sent') {
+            $this->assertSame(1, $this->dispatchDue());
+        } elseif ($stage === 'approved') {
+            $invoice->update(['approval_status' => 'approved']);
+        }
+        Mail::fake();
+        $invoice->refresh()->delete();
+
+        $other = $this->order($to + ['order_number' => 'ORD-OTHER', 'supplier_id' => $order->supplier_id]);
+        $again = $this->ingest($other);
+        $this->assertNotSame($invoice->id, $again->id);
+        try {
+            $this->accept($again);
+            $this->fail('A repeated invoice number must not gain acceptance for the other payer');
+        } catch (ValidationException) {
+        }
+        $this->assertSame(0, $this->dispatchDue());
+        $again->refresh()->update(['approval_status' => 'approved']);
+        $this->assertFalse(app(OkayToPay::class)->send($again));
+        Mail::assertNothingSent();
+    }
+
+    /**
+     * @param  array<string, ?string>  $from
+     * @param  array<string, ?string>  $to
+     */
+    #[DataProvider('ordinaryApprovals')]
+    public function test_an_ordinary_approval_blocks_both_flows_after_reclassification(array $from, array $to): void
+    {
+        config(['leasing.okp_invoices_from' => '', 'leasing.purchase_okp_invoices_from' => '']);
+        $order = $this->order($from);
+        $asset = Asset::factory()->create();
+        $invoice = $this->ingest($order, asset: $asset);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        $invoice = app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'pending']);
+
+        config(['leasing.okp_invoices_from' => '2026-09-01', 'leasing.purchase_okp_invoices_from' => '2026-09-01']);
+        $order->refresh()->update($to);
+        $this->ingest($order, asset: $asset);
+        $this->assertSame(0, $this->dispatchDue());
+        $this->expectException(ValidationException::class);
+        $this->accept($invoice->refresh());
+    }
+
+    /** @return array<string, array{array<string, ?string>, array<string, ?string>}> */
+    public static function ordinaryApprovals(): array
+    {
+        return [
+            'purchase to lease' => [self::AS_PURCHASE, self::AS_LEASE],
+            'lease to purchase' => [self::AS_LEASE, self::AS_PURCHASE],
+            'purchase stays' => [self::AS_PURCHASE, self::AS_PURCHASE],
+        ];
+    }
+
+    public function test_manual_approval_of_an_eligible_purchase_cannot_bypass_the_checks(): void
+    {
+        $invoice = $this->ingest($this->order());
+        $invoice->forceFill(['okp_status' => null])->save();
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        try {
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+            $this->fail('An eligible purchase cannot be approved without acceptance');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('approval_status', $e->errors());
+        }
+        $this->assertNotSame('approved', $invoice->refresh()->approval_status);
+    }
+
+    public function test_an_invoice_in_neither_flow_is_still_approved_the_ordinary_way(): void
+    {
+        $invoice = $this->ingest($this->order(['funding_account' => null]));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $this->assertSame('approved', $invoice->refresh()->approval_status);
+        $this->assertSame(0, OkayToPayFlowRecord::count());
+    }
+
+    public function test_an_account_off_the_purchase_list_is_not_a_purchase(): void
+    {
+        config(['leasing.purchase_okp_funding_accounts' => ['purchase_curriculum']]);
+
+        $this->assertFalse(OkayToPayFlow::isPurchase($this->order()));
+    }
+
+    public function test_a_lease_account_on_the_purchase_list_is_still_a_lease(): void
+    {
+        config(['leasing.purchase_okp_funding_accounts' => ['lease_admin'], 'leasing.okp_funding_accounts' => []]);
+
+        $this->assertFalse(OkayToPayFlow::isPurchase($this->order(['funding_account' => 'lease_admin'])));
+    }
+
+    public function test_an_invoice_with_no_order_gets_the_lease_rules(): void
+    {
+        $this->assertFalse(OkayToPayFlow::for(null)->forPurchases());
+        $this->assertFalse(OkayToPayFlow::for(new OrderInvoice)->forPurchases());
+    }
+
+    public function test_a_device_with_a_lessor_or_lease_contract_holds_a_purchase(): void
+    {
+        $order = $this->order();
+        $lessor = Supplier::where('name', 'Lessor One')->firstOrFail();
+        foreach ([['lessor_id' => $lessor->id], ['lease_contract_id' => '700100-009']] as $i => $facts) {
+            $invoice = $this->ingest($order, 'INV-LEASED-'.$i, asset: Asset::factory()->create($facts));
+            $this->assertSame(OkayToPay::HELD, $invoice->okp_status);
+            $this->assertStringContainsString('cannot be paid for as a purchase', implode(' ', $invoice->okp_reasons));
+        }
+    }
+
+    public function test_inventory_receipt_never_accepts_a_line_with_no_device(): void
+    {
+        config(['leasing.purchase_okp_acceptance_mode' => 'inventory']);
+        $ordered = Statuslabel::factory()->pending()->create(['name' => 'New (Ordered)']);
+        $received = Statuslabel::factory()->pending()->create(['name' => 'New (Inventoried)']);
+        $asset = Asset::factory()->create(['status_id' => $ordered->id]);
+        $invoice = $this->ingest($this->order(), asset: $asset, invoice: ['subtotal' => 110, 'tax_gst' => 5.5, 'total' => 115.5]);
+        $line = $invoice->items()->first()->replicate();
+        $line->forceFill(['item_type' => null, 'item_id' => null, 'description' => 'Cable', 'unit_cost' => 10])->save();
+
+        $this->actingAs(User::factory()->superuser()->create(), 'web');
+        $asset->update(['status_id' => $received->id]);
+        app(OkayToPay::class)->consider($invoice->refresh());
+
+        $this->assertSame([], app(OkayToPay::class)->mismatches($invoice, requireAcceptance: false));
+        $this->assertNull(app(OkayToPayAcceptance::class)->latest($invoice));
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+    }
+
+    public function test_an_acceptance_recorded_before_purchases_existed_stays_valid(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $evidence = app(OkayToPayAcceptance::class);
+
+        // The exact top-level facts, in order, that fingerprints were made from.
+        $this->assertSame(['policy', 'invoice', 'order', 'lines'], array_keys($evidence->snapshot($invoice)));
+
+        DB::table('okay_to_pay_flows')->delete();
+        $this->assertSame([], $evidence->reasons($invoice));
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    public function test_the_migration_gives_everything_already_handled_to_the_lease_flow(): void
+    {
+        $default = DB::getDefaultConnection();
+        config(['database.connections.okp_flows' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']]);
+        DB::setDefaultConnection('okp_flows');
+        try {
+            Schema::create('orders', function ($table) {
+                $table->id();
+                $table->unsignedBigInteger('supplier_id')->nullable();
+            });
+            Schema::create('order_invoices', function ($table) {
+                $table->id();
+                $table->unsignedBigInteger('order_id');
+                $table->string('invoice_number');
+                $table->string('okp_status')->nullable();
+            });
+            Schema::create('okay_to_pay_deliveries', function ($table) {
+                $table->id();
+                $table->unsignedBigInteger('invoice_id');
+                $table->string('invoice_key', 64);
+            });
+            DB::table('orders')->insert(['id' => 1, 'supplier_id' => 7]);
+            DB::table('order_invoices')->insert([
+                ['id' => 1, 'order_id' => 1, 'invoice_number' => ' INV-Held ', 'okp_status' => 'held'],
+                ['id' => 2, 'order_id' => 1, 'invoice_number' => 'INV-NONE', 'okp_status' => null],
+            ]);
+            // Its invoice row has since been deleted.
+            DB::table('okay_to_pay_deliveries')->insert(['invoice_id' => 9, 'invoice_key' => 'claimed-key']);
+
+            (require database_path('migrations/2026_11_28_130000_create_okay_to_pay_flows.php'))->up();
+
+            $rows = DB::table('okay_to_pay_flows')->orderBy('invoice_id')->get();
+            $this->assertSame([1, 9], $rows->pluck('invoice_id')->map(fn ($id) => (int) $id)->all());
+            $this->assertSame([hash('sha256', "7\ninv-held"), 'claimed-key'], $rows->pluck('invoice_key')->all());
+            $this->assertSame([OkayToPayFlow::LEASE], $rows->pluck('flow')->unique()->all());
+        } finally {
+            DB::setDefaultConnection($default);
+            DB::purge('okp_flows');
+        }
+    }
+
+    /** @return array<string, array{string}> */
+    public static function policyCases(): array
+    {
+        $fixture = json_decode(file_get_contents(__DIR__.'/../../fixtures/okay-to-pay-policy.json'), true, flags: JSON_THROW_ON_ERROR);
+
+        return array_combine($fixture['purchase_scenarios'], array_map(fn ($case) => [$case], $fixture['purchase_scenarios']));
+    }
+
+    #[DataProvider('policyCases')]
+    public function test_the_shared_purchase_policy_guards_actual_sending(string $scenario): void
+    {
+        $order = $this->order();
+        $invoice = $this->ingest($order);
+        $evidence = app(OkayToPayAcceptance::class);
+        if ($scenario !== 'missing') {
+            $this->accept($invoice);
+        }
+
+        match ($scenario) {
+            'missing', 'current' => null,
+            'stale_purchase_order' => $order->purchaseOrder->update(['po_number' => 'PO-CHANGED']),
+            'missing_purchase_order' => $order->update(['purchase_order_id' => null]),
+            'stale_serial' => $invoice->items()->first()->item->update(['serial' => 'SERIAL-CHANGED']),
+            'revoked' => $evidence->record($invoice, User::factory()->superuser()->create(), [
+                'decision' => 'revoke', 'fingerprint' => $evidence->fingerprint($invoice),
+                'expected_acceptance_id' => $evidence->latest($invoice)->id,
+            ]),
+            'cancelled' => $order->update(['status' => 'cancelled']),
+            'financial_mismatch' => $invoice->update(['total' => 1]),
+            'quote_unconfirmed' => $order->update(['quote_confirmed_at' => null]),
+            'lease_schedule_added' => $order->update(['lease_schedule' => '700100-009']),
+            'funding_cleared' => $order->update(['funding_account' => null]),
+            'adjustment' => $invoice->update(['invoice_type' => 'credit']),
+            'before_cutoff' => config(['leasing.purchase_okp_invoices_from' => '2026-09-11']),
+            'accounts_payable_settled' => $invoice->forceFill(['ap_status' => 'paid'])->save(),
+            'leased_asset' => $invoice->items()->first()->item->update(['lease_contract_id' => '700100-009']),
+            'handled_as_lease' => DB::table('okay_to_pay_flows')->update(['flow' => OkayToPayFlow::LEASE]),
+            'external_recipient' => config(['leasing.purchase_okp_to' => 'someone@outside.test']),
+            'lessor_recipient' => config(['leasing.purchase_okp_cc' => 'lessor@lessor.test']),
+            'no_recipient' => config(['leasing.purchase_okp_to' => '']),
+            'disputed' => null,
+            'unknown_delivery' => $this->failTransport(),
+        };
+
+        $invoice->refresh()->update(['approval_status' => $scenario === 'disputed' ? 'disputed' : 'approved']);
+        $this->assertSame($scenario === 'current', app(OkayToPay::class)->send($invoice));
+
+        if ($scenario === 'unknown_delivery') {
+            $this->assertSame(OkayToPay::UNCERTAIN, $invoice->refresh()->okp_status);
+            Mail::fake();
+            $this->assertFalse(app(OkayToPay::class)->send($invoice));
+        }
+
+        if ($scenario === 'current') {
+            $this->assertFalse(app(OkayToPay::class)->send($invoice));
+            Mail::assertSentCount(1);
+        } else {
+            Mail::assertNothingSent();
+        }
+    }
+
+    private function failTransport(): void
+    {
+        Mail::swap(new MailManager($this->app));
+        $transport = \Mockery::mock(TransportInterface::class);
+        $transport->shouldReceive('send')->once()->andThrow(new \RuntimeException('Connection lost after handoff'));
+        Mail::mailer()->setSymfonyTransport($transport);
+    }
+}

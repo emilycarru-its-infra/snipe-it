@@ -9,6 +9,7 @@ use App\Mail\EmailRegistry;
 use App\Mail\EmailTemplateWriter;
 use App\Models\EmailTemplate;
 use App\Models\User;
+use App\Services\Leasing\OkayToPayFlow;
 use App\Services\Teams\TeamsChannels;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\JsonResponse;
@@ -206,7 +207,7 @@ class EmailsController extends Controller
             return response()->json(['status' => 'error', 'messages' => trans('admin/settings/general.emails_preview_missing')], 404);
         }
 
-        if (isset($entry['lessor'])) {
+        if (EmailTemplateWriter::restrictsRecipients($entry)) {
             $defaults = isset($entry['defaults']) ? (array) ($entry['defaults'])() : [];
             $foreign = EmailTemplateWriter::foreignForLessor($entry, $key, [
                 'recipients' => implode(',', EmailTemplate::recipientsFor($key, $defaults['recipients'] ?? null)),
@@ -214,7 +215,7 @@ class EmailsController extends Controller
             ], EmailTemplate::forKey($key) ?? new EmailTemplate(['key' => $key]));
 
             if ($foreign) {
-                return response()->json(['status' => 'error', 'messages' => trans('admin/settings/general.emails_foreign_recipient', ['addresses' => implode(', ', $foreign)])], 409);
+                return response()->json(['status' => 'error', 'messages' => EmailTemplateWriter::refusedMessage($entry, $foreign)], 409);
             }
         }
 
@@ -388,21 +389,20 @@ class EmailsController extends Controller
         }
 
         $cc = array_values(array_filter((array) $request->input('cc', [])));
-        if ($key === \App\Services\Leasing\OkayToPay::KEY
+        if (in_array($key, [OkayToPayFlow::LEASE, OkayToPayFlow::PURCHASE], true)
             && (strcasecmp((string) $request->input('to'), (string) $request->user()?->email) !== 0 || $cc)) {
             return response()->json(['status' => 'error', 'messages' => trans('admin/purchase-orders/general.okp_test_sender_only')], 409);
         }
 
-
-        // A sample of a lessor's email still goes only to that lessor and us.
-        if (isset($entry['lessor'])) {
+        // A sample reaches nobody the email itself may not.
+        if (EmailTemplateWriter::restrictsRecipients($entry)) {
             $foreign = EmailTemplateWriter::foreignForLessor($entry, $key, [
                 'recipients' => (string) $request->input('to'),
                 'cc' => implode(',', $cc),
             ], EmailTemplate::forKey($key) ?? new EmailTemplate(['key' => $key]));
 
             if ($foreign) {
-                return response()->json(['status' => 'error', 'messages' => trans('admin/settings/general.emails_foreign_recipient', ['addresses' => implode(', ', $foreign)])], 409);
+                return response()->json(['status' => 'error', 'messages' => EmailTemplateWriter::refusedMessage($entry, $foreign)], 409);
             }
         }
 

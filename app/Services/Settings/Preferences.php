@@ -143,6 +143,7 @@ class Preferences
             'leasing.extension_watch.lookback_months' => ['group' => 'leasing', 'type' => 'int', 'default' => 6, 'rules' => $months],
             'leasing.extension_watch.overdue_months' => ['group' => 'leasing', 'type' => 'int', 'default' => 12, 'rules' => $months],
             'leasing.okp_funding_accounts' => ['group' => 'leasing', 'type' => 'list', 'default' => [], 'config' => 'leasing.okp_funding_accounts'],
+            'leasing.purchase_okp_funding_accounts' => ['group' => 'leasing', 'type' => 'list', 'default' => [], 'config' => 'leasing.purchase_okp_funding_accounts'],
             'leasing.okp_teams_channel' => ['group' => 'leasing', 'type' => 'string', 'default' => 'Procurement', 'config' => 'leasing.okp_teams_channel'],
 
             'procurement.part_number_stale_days' => ['group' => 'procurement', 'type' => 'int', 'default' => 92, 'rules' => ['min:1', 'max:3650']],

@@ -10,6 +10,7 @@ use App\Models\Order;
 use App\Models\OrderInvoice;
 use App\Models\OrderItem;
 use App\Models\OrderShipment;
+use App\Models\PurchaseOrder;
 use App\Models\Setting;
 use App\Models\Supplier;
 use App\Models\User;
@@ -49,6 +50,14 @@ class OkayToPayAcceptance
             'lines' => $lines,
         ];
 
+        // Only on purchases, so a snapshot that names no flow is a lease's:
+        // adding to those would make every acceptance already recorded stale.
+        if (OkayToPayFlow::for($invoice)->forPurchases()) {
+            $purchaseOrder = OkayToPayFlow::purchaseOrderFor($invoice);
+            $facts['flow'] = OkayToPayFlow::PURCHASE;
+            $facts['purchase_order'] = [$purchaseOrder?->id, $purchaseOrder?->po_number];
+        }
+
         return $facts;
     }
 
@@ -65,9 +74,14 @@ class OkayToPayAcceptance
         Asset::withTrashed()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
         OrderShipment::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
         $order = $invoice->order()->first();
-        $lessor = OkayToPay::lessor();
+        $flow = OkayToPayFlow::for($invoice, $order);
+        $lessor = $flow->lessor();
+        if ($flow->forPurchases()) {
+            PurchaseOrder::whereIn('id', array_filter([$invoice->purchase_order_id, $order?->purchase_order_id]))
+                ->orderBy('id')->lockForUpdate()->get();
+        }
         Supplier::whereIn('id', array_filter([$order?->supplier_id, $lessor?->id]))->orderBy('id')->lockForUpdate()->get();
-        EmailTemplate::where('key', OkayToPay::KEY)->lockForUpdate()->first();
+        EmailTemplate::where('key', $flow->key)->lockForUpdate()->first();
     }
 
     public function latest(OrderInvoice $invoice): ?Acceptance
@@ -79,7 +93,7 @@ class OkayToPayAcceptance
     {
         $current = $this->fingerprint($invoice);
         $acceptance = $this->latest($invoice);
-        if (! $acceptance && app(OkayToPayInventoryReceipt::class)->enabled()) {
+        if (! $acceptance && app(OkayToPayInventoryReceipt::class)->enabledFor($invoice)) {
             return [trans('admin/purchase-orders/general.okp_reason_inventory_receipt')];
         }
         if (! $acceptance || $acceptance->decision !== 'accept') {
@@ -129,8 +143,8 @@ class OkayToPayAcceptance
             }
             if ($data['decision'] === 'accept') {
                 $okayToPay = app(OkayToPay::class);
-                if ($okayToPay->mode() === 'off' || ! $okayToPay->applies($invoice)) {
-                    throw ValidationException::withMessages(['decision' => trans('admin/purchase-orders/general.okp_reason_ineligible')]);
+                if ($okayToPay->mode($invoice) === 'off' || ! $okayToPay->applies($invoice)) {
+                    throw ValidationException::withMessages(['decision' => OkayToPayFlow::for($invoice)->ineligibleReason()]);
                 }
                 $reasons = $okayToPay->mismatches($invoice, requireAcceptance: false);
                 if ($reasons) {

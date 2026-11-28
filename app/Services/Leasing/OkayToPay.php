@@ -12,6 +12,7 @@ use App\Models\Order;
 use App\Models\OrderInvoice;
 use App\Models\Supplier;
 use App\Services\Settings\Preferences;
+use App\Services\SupplierAccounts;
 use App\Services\Teams\TeamsCard;
 use App\Services\Teams\TeamsNotifier;
 use Illuminate\Support\Carbon;
@@ -21,8 +22,9 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 
 /**
- * Tells the lessor "OK to pay" for an invoice on a lease account, before the
- * lessor has to ask for it.
+ * Tells whoever pays an invoice that it is OK to pay: the lessor for an order
+ * on a lease account, our own accounts payable for one on a purchase account.
+ * OkayToPayFlow decides which, and holds everything that differs.
  *
  * A vendor bills the lessor, not us, for equipment on a lease schedule, and
  * the lessor holds payment until we confirm the invoice. That confirmation
@@ -45,7 +47,7 @@ use Illuminate\Support\Facades\Mail;
  */
 class OkayToPay
 {
-    public const KEY = 'procurement.okay_to_pay';
+    public const KEY = OkayToPayFlow::LEASE;
 
     public const QUEUED = 'queued';
 
@@ -60,12 +62,12 @@ class OkayToPay
     public function __construct(private readonly TeamsNotifier $teams) {}
 
     /**
-     * One of this email's settings: Settings → Emails when an admin has set
+     * One of the lease email's settings: Settings → Emails when an admin has set
      * it, otherwise the environment default in config/leasing.php.
      */
     public static function setting(string $name): mixed
     {
-        return EmailTemplate::optionFor(self::KEY, $name, config('leasing.okp_'.$name));
+        return OkayToPayFlow::lease()->setting($name);
     }
 
     /**
@@ -79,11 +81,10 @@ class OkayToPay
         return $name === '' ? null : Supplier::where('name', $name)->first();
     }
 
-    public function mode(): string
+    /** The sending mode for this invoice's flow; the lease flow's without one. */
+    public function mode(?OrderInvoice $invoice = null): string
     {
-        $mode = (string) self::setting('mode');
-
-        return in_array($mode, ['review', 'auto'], true) ? $mode : 'off';
+        return OkayToPayFlow::for($invoice)->mode();
     }
 
     /**
@@ -94,7 +95,7 @@ class OkayToPay
     public function consider(OrderInvoice $invoice, bool $defer = true): void
     {
         OkayToPayHistory::protect($invoice);
-        if ($this->mode() === 'off' || ! $this->applies($invoice) || $invoice->okp_status === self::SENT || OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
+        if ($this->mode($invoice) === 'off' || ! $this->applies($invoice) || $invoice->okp_status === self::SENT || OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
             return;
         }
 
@@ -110,12 +111,14 @@ class OkayToPay
             return;
         }
 
-        if (! $this->recipients()) {
+        $flow = OkayToPayFlow::for($invoice);
+        if (! $flow->forPurchases() && ! $flow->recipients()) {
             Log::warning('OK to pay: no recipients configured, invoice '.$invoice->invoice_number.' not queued.');
 
             return;
         }
 
+        $flow->remember($invoice);
         app(OkayToPayInventoryReceipt::class)->acceptIfReady($invoice);
         $reasons = $this->mismatches($invoice);
         $before = [$invoice->okp_status, $invoice->okp_reasons];
@@ -129,7 +132,7 @@ class OkayToPay
             $invoice->forceFill([
                 'okp_status' => self::QUEUED,
                 'okp_reasons' => null,
-                'okp_send_after' => $invoice->okp_send_after ?? now()->addHours($this->reviewHours()),
+                'okp_send_after' => $invoice->okp_send_after ?? now()->addHours($flow->reviewHours()),
             ]);
         }
 
@@ -141,16 +144,27 @@ class OkayToPay
     }
 
     /**
-     * Whether the lessor pays this invoice: a regular invoice on an order
-     * funded from a lease account and placed on a schedule.
+     * Whether this invoice needs an OK to pay: a regular invoice on an order
+     * that is either funded from a lease account and placed on a schedule, or
+     * a purchase. One order can never be both.
      */
     public function applies(OrderInvoice $invoice): bool
     {
         $order = $invoice->order;
-        $from = (string) self::setting('invoices_from');
+        $flow = OkayToPayFlow::for($invoice);
+        $from = (string) $flow->setting('invoices_from');
 
         if ($from === '' || ! $invoice->invoice_date || $invoice->invoice_date->lt(Carbon::parse($from)->startOfDay())) {
             return false;
+        }
+
+        // Ordinary approval of a purchase invoice must not change until this
+        // is switched on. One accounts payable has already dealt with has
+        // nothing left to authorize. With nobody to tell, it is held.
+        if ($flow->forPurchases()) {
+            return $flow->mode() !== 'off'
+                && ! $invoice->isAdjustment()
+                && ! $this->settledByAccountsPayable($invoice);
         }
 
         // Another lessor's lease is not ours to sign off to this one. A
@@ -170,6 +184,14 @@ class OkayToPay
             && in_array($order->funding_account, Preferences::get('leasing.okp_funding_accounts'), true);
     }
 
+    /** Scheduled, paid, part paid or voided, as the finance system reports it. */
+    private function settledByAccountsPayable(OrderInvoice $invoice): bool
+    {
+        return in_array($invoice->ap_status, ['scheduled', 'paid', 'partially_paid', 'voided'], true)
+            || $invoice->ap_paid_at !== null
+            || (float) $invoice->ap_paid_amount > 0;
+    }
+
     /**
      * Everything that stops the invoice going out on its own. Empty means it
      * matches its order.
@@ -178,7 +200,7 @@ class OkayToPay
      */
     public function mismatches(OrderInvoice $invoice, bool $requireAcceptance = true): array
     {
-        $invoice->refresh()->load(['order', 'items.item']);
+        $invoice->refresh()->load(['order.purchaseOrder', 'purchaseOrder', 'items.item']);
         $reasons = $requireAcceptance ? app(OkayToPayAcceptance::class)->reasons($invoice) : [];
         $order = $invoice->order;
         if (OkayToPayHistory::blocked($invoice)) {
@@ -199,11 +221,13 @@ class OkayToPay
             return $reasons;
         }
 
-        $lessor = self::lessor();
-        $owner = app(LessorGuard::class)->lessorForContract($order->lease_schedule);
-        if (! $lessor || ! $owner || $owner->id !== $lessor->id) {
-            $reasons[] = trans('admin/purchase-orders/general.okp_reason_lessor_unknown', ['schedule' => $order->lease_schedule]);
+        $flow = OkayToPayFlow::for($invoice);
+        if ($flow->conflictsWith($invoice)) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_other_flow');
         }
+        $reasons = array_merge($reasons, $flow->forPurchases()
+            ? $this->purchaseMismatches($invoice)
+            : $this->leaseMismatches($order));
 
         if (! $order->supplier_id || blank($invoice->invoice_number)) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_vendor_missing');
@@ -249,8 +273,8 @@ class OkayToPay
 
             if (! $asset instanceof Asset) {
                 $reasons[] = trans('admin/purchase-orders/general.okp_reason_missing_asset', ['description' => $line->description ?: '#'.$line->item_id]);
-            } elseif ($lessor && $asset->lessor_id && (int) $asset->lessor_id !== (int) $lessor->id) {
-                $reasons[] = trans('admin/purchase-orders/general.okp_reason_asset_lessor', ['tag' => $asset->asset_tag]);
+            } elseif ($ownership = $flow->forPurchases() ? $this->purchaseAssetMismatch($asset) : $this->leaseAssetMismatch($asset)) {
+                $reasons[] = $ownership;
             } elseif ($asset->status?->archived || $asset->decommission_date) {
                 $reasons[] = trans('admin/purchase-orders/general.okp_reason_asset_withdrawn');
             } elseif (blank($asset->serial)) {
@@ -281,6 +305,66 @@ class OkayToPay
     }
 
     /**
+     * Lease only: the schedule must belong to the lessor this is for.
+     *
+     * @return array<int, string>
+     */
+    private function leaseMismatches(Order $order): array
+    {
+        $lessor = self::lessor();
+        $owner = app(LessorGuard::class)->lessorForContract($order->lease_schedule);
+
+        return ! $lessor || ! $owner || $owner->id !== $lessor->id
+            ? [trans('admin/purchase-orders/general.okp_reason_lessor_unknown', ['schedule' => $order->lease_schedule])]
+            : [];
+    }
+
+    private function leaseAssetMismatch(Asset $asset): ?string
+    {
+        $lessor = self::lessor();
+
+        return $lessor && $asset->lessor_id && (int) $asset->lessor_id !== (int) $lessor->id
+            ? trans('admin/purchase-orders/general.okp_reason_asset_lessor', ['tag' => $asset->asset_tag])
+            : null;
+    }
+
+    /**
+     * Purchase only: there must be someone to tell, and a purchase order
+     * record, since accounts payable works by its number and the vendor's
+     * order number is no substitute. An invoice number already claimed on
+     * another row is never claimed again.
+     *
+     * @return array<int, string>
+     */
+    private function purchaseMismatches(OrderInvoice $invoice): array
+    {
+        $reasons = [];
+
+        if (OkayToPayFlow::purchase()->recipients() === []) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_no_recipient');
+        }
+
+        if (blank(OkayToPayFlow::purchaseOrderFor($invoice)?->po_number)) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_no_purchase_order');
+        }
+
+        $key = OkayToPayHistory::identityKey($invoice->order?->supplier_id, $invoice->invoice_number);
+        if ($key && OkayToPayDelivery::where('invoice_key', $key)->where('invoice_id', '!=', $invoice->id)->exists()) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_delivery_reserved');
+        }
+
+        return $reasons;
+    }
+
+    /** A leased device is the lessor's to pay for, whatever its order says. */
+    private function purchaseAssetMismatch(Asset $asset): ?string
+    {
+        return $asset->lessor_id || filled($asset->lease_contract_id)
+            ? trans('admin/purchase-orders/general.okp_reason_purchase_leased_asset', ['tag' => $asset->asset_tag])
+            : null;
+    }
+
+    /**
      * The scheduled pass: send what is due or approved, hold what someone
      * disputed, and remind the channel the day before a send.
      *
@@ -290,7 +374,7 @@ class OkayToPay
     {
         $counts = ['sent' => 0, 'held' => 0, 'reminded' => 0];
 
-        if ($this->mode() === 'off') {
+        if (collect(OkayToPayFlow::all())->every(fn (OkayToPayFlow $flow) => $flow->mode() === 'off')) {
             return $counts;
         }
 
@@ -301,6 +385,11 @@ class OkayToPay
 
         $ready = collect();
         foreach ($invoices as $invoice) {
+            $flow = OkayToPayFlow::for($invoice);
+            if ($flow->mode() === 'off') {
+                continue;
+            }
+
             // A receiving action or corrected commercial facts may have released a held invoice.
             if ($invoice->okp_status === self::HELD) {
                 $this->consider($invoice);
@@ -325,7 +414,7 @@ class OkayToPay
                 continue;
             }
 
-            if ($this->mode() !== 'auto' || ! $invoice->okp_send_after) {
+            if ($flow->mode() !== 'auto' || ! $invoice->okp_send_after) {
                 continue;
             }
 
@@ -344,15 +433,14 @@ class OkayToPay
                 continue;
             }
 
-            if ($this->reviewed() && ! $invoice->okp_reminded_at && $invoice->okp_send_after->lte(now()->addHours($this->reminderHours()))) {
+            if ($this->reviewed($flow) && ! $invoice->okp_reminded_at && $invoice->okp_send_after->lte(now()->addHours($this->reminderHours($flow)))) {
                 $invoice->forceFill(['okp_reminded_at' => now()])->save();
                 $this->announce($invoice, 'reminder', false);
                 $counts['reminded']++;
             }
         }
 
-        $groups = config('leasing.okp_group_by_order')
-            ? $ready->groupBy('order_id') : $ready->map(fn ($invoice) => collect([$invoice]));
+        $groups = $ready->groupBy(fn (OrderInvoice $invoice) => OkayToPayFlow::for($invoice)->groupKey($invoice));
         foreach ($groups as $group) {
             $counts['sent'] += $group->count() > 1 ? $this->sendTogether($group) : (int) $this->send($group->first());
             foreach ($group as $invoice) {
@@ -429,6 +517,9 @@ class OkayToPay
         }
         if ($invoices->pluck('order_id')->unique()->count() !== 1) {
             throw new \InvalidArgumentException('Payment batches must belong to one order.');
+        }
+        if (OkayToPayFlow::mixesPurchaseOrders($invoices)) {
+            throw new \InvalidArgumentException('Payment batches for a purchase must belong to one purchase order.');
         }
         $batch = DB::transaction(function () use ($invoices) {
             Order::whereKey($invoices->first()->order_id)->lockForUpdate()->first();
@@ -515,36 +606,38 @@ class OkayToPay
                 return null;
             }
             Preferences::flush();
+            SupplierAccounts::flush();
             app(LessorGuard::class)->forgetPrefixes();
             app(OkayToPayAcceptance::class)->lockFacts($current);
-            if (! in_array($current->okp_status, [self::QUEUED, self::HELD], true) || $this->mode() === 'off' || ! $this->applies($current)) {
-                $this->hold($current, [trans('admin/purchase-orders/general.okp_reason_ineligible')]);
+            $flow = OkayToPayFlow::for($current);
+            if (! in_array($current->okp_status, [self::QUEUED, self::HELD], true) || $flow->mode() === 'off' || ! $this->applies($current)) {
+                $this->hold($current, [$flow->ineligibleReason()]);
 
                 return null;
             }
             if (! $this->dueForSending($current)) {
                 return null;
             }
+            $flow->remember($current);
             $reasons = $this->mismatches($current);
             if ($reasons) {
                 $this->hold($current, $reasons);
 
                 return null;
             }
-            $to = $this->recipients();
-            $cc = array_values(array_diff(EmailTemplate::ccFor(self::KEY, config('leasing.okp_cc')), $to));
-            $lessor = self::lessor();
-            $foreign = $lessor ? app(LessorGuard::class)->foreignRecipients($lessor, array_merge($to, $cc)) : array_merge($to, $cc);
+            $to = $flow->recipients();
+            $cc = $flow->cc();
+            $foreign = $flow->refused(array_merge($to, $cc));
             if (! $to || $foreign) {
                 $this->hold($current, [! $to
                     ? trans('admin/purchase-orders/general.okp_reason_no_recipient')
-                    : trans('admin/purchase-orders/general.okp_reason_foreign_recipient', ['addresses' => implode(', ', $foreign)])]);
+                    : $flow->refusedReason($foreign)]);
 
                 return null;
             }
             $evidence = app(OkayToPayAcceptance::class)->latest($current);
             BaseMailable::flushSubjectCache();
-            $mail = new OkayToPayMail($current);
+            $mail = new OkayToPayMail($current, flow: $flow);
             $payload = json_encode($mail->freeze(), JSON_THROW_ON_ERROR);
             $delivery = OkayToPayDelivery::create([
                 'invoice_id' => $current->id,
@@ -556,7 +649,7 @@ class OkayToPay
                 'cc' => implode(', ', $cc),
                 'payload' => $payload,
                 'payload_digest' => hash('sha256', $payload),
-                'routing_digest' => $this->routingDigest(),
+                'routing_digest' => $this->routingDigest($flow),
                 'claimed_at' => now(),
             ]);
             $current->forceFill(['okp_status' => self::SENDING, 'okp_reasons' => null])->save();
@@ -572,40 +665,43 @@ class OkayToPay
         $acceptance = app(OkayToPayAcceptance::class);
         $acceptance->lockFacts($checked);
         Preferences::flush();
+        SupplierAccounts::flush();
         app(LessorGuard::class)->forgetPrefixes();
         $reasons = $this->mismatches($checked);
-        $currentTo = $this->recipients();
-        $currentCc = array_values(array_diff(EmailTemplate::ccFor(self::KEY, config('leasing.okp_cc')), $currentTo));
-        if (! $this->dueForSending($checked, reserved: true) || $this->mode() === 'off' || ! $this->applies($checked)
+        $flow = OkayToPayFlow::for($checked);
+        $currentTo = $flow->recipients();
+        $currentCc = $flow->cc();
+        if (! $this->dueForSending($checked, reserved: true) || $flow->mode() === 'off' || ! $this->applies($checked)
             || ! hash_equals($delivery->fingerprint, $acceptance->fingerprint($checked))
-            || ! hash_equals($delivery->routing_digest, $this->routingDigest())
+            || ! hash_equals($delivery->routing_digest, $this->routingDigest($flow))
             || $to !== $currentTo || $cc !== $currentCc) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_acceptance_stale');
         }
-        $lessor = self::lessor();
-        $foreign = $lessor ? app(LessorGuard::class)->foreignRecipients($lessor, array_merge($currentTo, $currentCc)) : array_merge($currentTo, $currentCc);
+        $foreign = $flow->refused(array_merge($currentTo, $currentCc));
         if ($foreign) {
-            $reasons[] = trans('admin/purchase-orders/general.okp_reason_foreign_recipient', ['addresses' => implode(', ', $foreign)]);
+            $reasons[] = $flow->refusedReason($foreign);
         }
+
         return $reasons;
     }
 
     private function dueForSending(OrderInvoice $invoice, bool $reserved = false): bool
     {
         return $invoice->approval_status === 'approved'
-            || ($this->mode() === 'auto'
+            || ($this->mode($invoice) === 'auto'
                 && $invoice->okp_status === ($reserved ? self::SENDING : self::QUEUED)
                 && $invoice->okp_send_after?->isPast());
     }
 
-    private function routingDigest(): string
+    private function routingDigest(OkayToPayFlow $flow): string
     {
-        $template = EmailTemplate::forKey(self::KEY);
-        $lessor = self::lessor();
+        $template = EmailTemplate::forKey($flow->key);
+        $lessor = $flow->lessor();
 
         return hash('sha256', json_encode([
-            $this->recipients(), EmailTemplate::ccFor(self::KEY, config('leasing.okp_cc')),
-            $this->mode(), config('leasing.okp_group_by_order'), self::setting('invoices_from'), self::setting('from_address'), self::setting('from_name'),
+            $flow->key,
+            $flow->recipients(), $flow->configuredCc(),
+            $flow->mode(), $flow->groupsByOrder(), $flow->setting('invoices_from'), $flow->setting('from_address'), $flow->setting('from_name'),
             $template?->subject, $template?->body,
             $lessor?->id, $lessor?->email, $lessor?->lease_emails, $lessor?->contract_prefixes,
             app(LessorGuard::class)->internalDomains(),
@@ -623,25 +719,14 @@ class OkayToPay
         $this->announce($invoice, 'held', false);
     }
 
-    /** @return array<int, string> */
-    public function recipients(): array
-    {
-        return EmailTemplate::recipientsFor(self::KEY, config('leasing.okp_to'));
-    }
-
-    private function reviewHours(): int
-    {
-        return max(0, (int) self::setting('review_hours'));
-    }
-
     /**
      * With no review window an invoice that matches simply goes, and the only
      * thing worth a card is one that did not: queued, reminder and sent cards
      * belong to the reviewed flow.
      */
-    private function reviewed(): bool
+    private function reviewed(OkayToPayFlow $flow): bool
     {
-        return $this->reviewHours() > 0;
+        return $flow->reviewHours() > 0;
     }
 
     /**
@@ -649,15 +734,15 @@ class OkayToPay
      * quarter of the window, so a one-day window nudges six hours out rather
      * than repeating the queued card the moment it is posted.
      */
-    private function reminderHours(): int
+    private function reminderHours(OkayToPayFlow $flow): int
     {
-        return max(1, min(24, intdiv(max(1, $this->reviewHours()), 4)));
+        return max(1, min(24, intdiv(max(1, $flow->reviewHours()), 4)));
     }
 
-    /** The Teams channel the cards go to. */
+    /** The Teams channel the lease cards go to. */
     public function channel(): string
     {
-        return (string) (EmailTemplate::optionFor(self::KEY, 'teams_channel') ?: Preferences::get('leasing.okp_teams_channel'));
+        return OkayToPayFlow::lease()->channel();
     }
 
     /**
@@ -665,7 +750,8 @@ class OkayToPay
      */
     public function announce(OrderInvoice $invoice, string $event, bool $defer = true): void
     {
-        if ($event !== 'held' && ! $this->reviewed()) {
+        $flow = OkayToPayFlow::for($invoice);
+        if ($event !== 'held' && ! $this->reviewed($flow)) {
             return;
         }
 
@@ -673,8 +759,8 @@ class OkayToPay
 
         try {
             $defer
-                ? $this->teams->sendLater($card, $this->channel(), self::KEY)
-                : $this->teams->send($card, $this->channel(), self::KEY);
+                ? $this->teams->sendLater($card, $flow->channel(), $flow->key)
+                : $this->teams->send($card, $flow->channel(), $flow->key);
         } catch (\Throwable $e) {
             Log::warning('OK to pay card failed for invoice '.$invoice->invoice_number.': '.$e->getMessage());
         }
@@ -684,6 +770,9 @@ class OkayToPay
     {
         $invoice->loadMissing(['order.supplier', 'items.item']);
         $order = $invoice->order;
+        $reference = OkayToPayFlow::for($invoice)->forPurchases()
+            ? OkayToPayFlow::purchaseOrderFor($invoice)?->po_number
+            : $order->lease_schedule;
         $when = $invoice->okp_send_after ? Carbon::parse($invoice->okp_send_after)->timezone(config('app.timezone')) : null;
 
         [$title, $accent] = match ($event) {
@@ -701,14 +790,14 @@ class OkayToPay
 
         $card = TeamsCard::make($title.' — '.$invoice->invoice_number)
             ->accent($accent)
-            ->subtitle(trim(($order->supplier->name ?? '').' · '.$order->lease_schedule, ' ·'))
+            ->subtitle(trim(($order->supplier->name ?? '').' · '.$reference, ' ·'))
             ->facts([
                 trans('admin/purchase-orders/general.okp_fact_order') => $order->order_number,
                 trans('admin/purchase-orders/general.okp_fact_invoice_date') => optional($invoice->invoice_date)->toDateString(),
                 trans('admin/purchase-orders/general.okp_fact_total') => self::money($invoice->total).' (GST '.self::money($invoice->tax_gst).')',
                 trans('admin/purchase-orders/general.okp_fact_serials') => $serials->isEmpty() ? null : $serials->implode(', '),
                 trans('admin/purchase-orders/general.okp_fact_sends') => in_array($event, ['queued', 'reminder'], true) && $when
-                    ? ($this->mode() === 'auto' ? $when->format('D M j, g:i A') : trans('admin/purchase-orders/general.okp_fact_sends_on_approval'))
+                    ? ($this->mode($invoice) === 'auto' ? $when->format('D M j, g:i A') : trans('admin/purchase-orders/general.okp_fact_sends_on_approval'))
                     : null,
                 trans('admin/purchase-orders/general.okp_fact_sent_to') => $event === 'sent' ? $invoice->okp_sent_to : null,
             ]);

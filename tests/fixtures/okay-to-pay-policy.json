@@ -21,5 +21,28 @@
     "closed_lease",
     "historical_reopen",
     "historical_identity_repost"
+  ],
+  "purchase_scenarios": [
+    "missing",
+    "current",
+    "stale_purchase_order",
+    "missing_purchase_order",
+    "stale_serial",
+    "revoked",
+    "cancelled",
+    "disputed",
+    "financial_mismatch",
+    "quote_unconfirmed",
+    "lease_schedule_added",
+    "funding_cleared",
+    "adjustment",
+    "before_cutoff",
+    "accounts_payable_settled",
+    "leased_asset",
+    "handled_as_lease",
+    "external_recipient",
+    "lessor_recipient",
+    "no_recipient",
+    "unknown_delivery"
   ]
 }

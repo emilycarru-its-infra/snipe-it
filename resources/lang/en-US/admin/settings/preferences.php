@@ -183,6 +183,10 @@ return [
             'label' => 'OK to pay: funding accounts',
             'help' => 'Funding accounts whose invoices the lessor pays, so need its OK to pay. Defaults to the leasing configuration.',
         ],
+        'leasing.purchase_okp_funding_accounts' => [
+            'label' => 'OK to pay: purchase accounts',
+            'help' => 'Purchase accounts whose invoices need an OK to pay to our own accounts payable. An account also listed as one the lessor pays is never treated as a purchase.',
+        ],
         'leasing.okp_teams_channel' => [
             'label' => 'OK to pay: Teams channel',
             'help' => 'Where OK to pay cards post when Settings > Emails names no channel. Defaults to the LEASING_OKP_TEAMS_CHANNEL environment value.',
