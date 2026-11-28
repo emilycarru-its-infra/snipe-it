@@ -8,6 +8,7 @@ use App\Models\Asset;
 use App\Models\DeploymentItem;
 use App\Models\DeploymentWave;
 use App\Models\Location;
+use App\Models\Order;
 use App\Services\Deployments\StorageInventory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -22,6 +23,8 @@ class StorageController extends Controller
 
     public function index(): JsonResponse
     {
+        // The page needs both: it names the orders devices came on.
+        $this->authorize('view', Order::class);
         $this->authorize('deployments.view');
 
         $overview = $this->storage->overview();
@@ -119,6 +122,7 @@ class StorageController extends Controller
      */
     public function config(Request $request): JsonResponse
     {
+        $this->authorize('view', Order::class);
         $this->authorize('deployments.edit');
 
         $data = $request->validate([

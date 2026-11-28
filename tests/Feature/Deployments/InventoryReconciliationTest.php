@@ -405,8 +405,18 @@ class InventoryReconciliationTest extends TestCase
         $this->putJson(route('api.deployments.storage.config'), [])->assertJsonPath('status', 'error');
         $this->assertEquals(20, $this->room->fresh()->storage_capacity);
 
-        $viewer = User::factory()->create(['permissions' => json_encode(['deployments.view' => '1'])]);
-        $this->actingAsForApi($viewer)->getJson(route('api.deployments.storage.index'))->assertOk();
+        $reader = User::factory()->create([
+            'permissions' => json_encode(['procurement.view' => '1', 'deployments.view' => '1']),
+        ]);
+        $this->actingAsForApi($reader)->getJson(route('api.deployments.storage.index'))->assertOk();
         $this->putJson(route('api.deployments.storage.config'), ['rooms' => []])->assertForbidden();
+
+        // Like the page, deployments access alone is not enough.
+        $deploymentsOnly = User::factory()->create([
+            'permissions' => json_encode(['deployments.view' => '1', 'deployments.edit' => '1']),
+        ]);
+        $this->actingAsForApi($deploymentsOnly)->getJson(route('api.deployments.storage.index'))->assertForbidden();
+        $this->putJson(route('api.deployments.storage.config'), ['rooms' => []])->assertForbidden();
+        $this->assertEquals(20, $this->room->fresh()->storage_capacity);
     }
 }
