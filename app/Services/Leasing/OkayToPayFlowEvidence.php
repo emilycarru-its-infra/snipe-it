@@ -23,8 +23,11 @@ use Illuminate\Support\Facades\DB;
  */
 class OkayToPayFlowEvidence
 {
-    /** Settlements that mean a lessor was, or may have been, told. */
-    private const TOLD = ['previously_sent', 'legacy_delivery_unknown'];
+    /**
+     * The one settlement that means nobody was told: an ordinary approval.
+     * Any other, even one not known here, means a lessor may have been.
+     */
+    private const NOT_TOLD = 'legacy_approved';
 
     public function __construct(private readonly LessorGuard $guard) {}
 
@@ -32,7 +35,7 @@ class OkayToPayFlowEvidence
     public function backfill(): void
     {
         OkayToPayDelivery::whereNull('flow')->eachById(fn (OkayToPayDelivery $claim) => $this->settleClaim($claim));
-        OkayToPayLegacySettlement::whereIn('reason', self::TOLD)
+        OkayToPayLegacySettlement::where('reason', '!=', self::NOT_TOLD)
             ->eachById(fn (OkayToPayLegacySettlement $settlement) => $this->coverSettlement($settlement));
         self::handledRows()->eachById(fn (OrderInvoice $invoice) => $this->coverRow($invoice));
     }
@@ -45,7 +48,7 @@ class OkayToPayFlowEvidence
             ->when($key !== null, fn ($query) => $query->orWhere('invoice_key', $key));
 
         OkayToPayDelivery::whereNull('flow')->where($same)->get()->each(fn ($claim) => $this->settleClaim($claim));
-        OkayToPayLegacySettlement::whereIn('reason', self::TOLD)->where($same)->get()
+        OkayToPayLegacySettlement::where('reason', '!=', self::NOT_TOLD)->where($same)->get()
             ->each(fn ($settlement) => $this->coverSettlement($settlement));
 
         // A row can be held with no record because it conflicted with one, so

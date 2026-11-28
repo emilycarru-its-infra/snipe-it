@@ -9,6 +9,7 @@ use App\Models\OkayToPayDelivery;
 use App\Models\Order;
 use App\Models\OrderInvoice;
 use App\Models\User;
+use App\Services\Leasing\AccountsPayableState;
 use App\Services\Leasing\OkayToPay;
 use App\Services\Leasing\OkayToPayAcceptance;
 use App\Services\Leasing\OkayToPayFlow;
@@ -53,10 +54,16 @@ class InvoiceApproval
                 throw ValidationException::withMessages(['approval_status' => $conflict]);
             }
 
-            // A purchase already approved authorizes nothing new when saved again.
-            if ($status === 'approved' && $invoice->okp_status !== OkayToPay::SENT
+            if ($this->recordsPastPayment($invoice, $okp, $status, $approvedAt)) {
+                // Nothing may ever be sent for it now. With no OK to pay
+                // status, saving it as approved also saves the permanent
+                // block in OkayToPayHistory, which outlasts later AP changes.
+                OkayToPayFlow::purchase()->remember($invoice);
+                $invoice->forceFill(['okp_status' => null, 'okp_reasons' => null, 'okp_send_after' => null]);
+            } elseif ($status === 'approved' && $invoice->okp_status !== OkayToPay::SENT
+                // A purchase already approved authorizes nothing new when saved again.
                 && ! ($invoice->isApproved() && OkayToPayFlow::for($invoice)->forPurchases())
-                && ($invoice->okp_status !== null || $okp->applies($invoice))) {
+                && $okp->guardsApproval($invoice)) {
                 $reasons = $okp->mismatches($invoice);
                 if (OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
                     $reasons[] = trans('admin/purchase-orders/general.okp_reason_delivery_reserved');
@@ -119,6 +126,24 @@ class InvoiceApproval
 
             return $invoice;
         });
+    }
+
+    /**
+     * Whether this only records, with its date, a purchase payment that
+     * accounts payable has proof of. That is the one new approval that can
+     * skip the OK to pay checks, because it authorizes nothing. A claim or
+     * send means somebody may have been told, so it never applies to those.
+     */
+    private function recordsPastPayment(OrderInvoice $invoice, OkayToPay $okp, string $status, ?Carbon $approvedAt): bool
+    {
+        return $status === 'approved'
+            && ! $invoice->isApproved()
+            && $approvedAt !== null
+            && in_array($invoice->okp_status, [null, OkayToPay::QUEUED, OkayToPay::HELD], true)
+            && $invoice->okp_sent_at === null
+            && $okp->inPurchaseScope($invoice)
+            && AccountsPayableState::of($invoice) === AccountsPayableState::Paid
+            && ! OkayToPayDelivery::where('invoice_id', $invoice->id)->exists();
     }
 
     /**
