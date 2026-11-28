@@ -35,11 +35,11 @@ class OkayToPayBatchMail extends OkayToPayMail
         $from = $this->fromAddress();
 
         return new Envelope(from: $from, replyTo: [$from], subject: $this->overriddenSubject($this->flow->key,
-            trans($this->flow->forPurchases() ? 'mail.okay_to_pay_purchase_batch_subject' : 'mail.okay_to_pay_batch_subject', [
+            trans($this->flow->forPurchases() ? 'mail.okay_to_pay_purchase_batch_subject' : 'mail.okay_to_pay_batch_subject', array_map($this->cleanLine(...), [
                 'supplier' => $this->invoice->order->supplier?->name,
                 'order' => $this->invoice->order->order_number,
                 'purchase_order' => $this->purchaseOrderNumber(),
-            ])));
+            ]))));
     }
 
     public function content(): Content
@@ -53,15 +53,19 @@ class OkayToPayBatchMail extends OkayToPayMail
             $content = $single->bodyContent($this->flow->key, 'notifications.markdown.okay-to-pay', $data);
             $data['custom_body'] = $content->markdown === 'mail.markdown.dynamic' ? ($content->with['body'] ?? null) : null;
 
+            // The heading is inside HTML, where Markdown is not read.
+            $data['heading'] = $this->cleanLine($invoice->invoice_number);
+
             return $data;
         });
 
-        return new Content(markdown: 'notifications.markdown.okay-to-pay-batch', with: [
-            'sections' => $sections, 'order' => $this->invoice->order,
+        // The sections are already clean, and a custom body is the template's.
+        return new Content(markdown: 'notifications.markdown.okay-to-pay-batch', with: ['sections' => $sections] + $this->clean([
+            'order' => $this->invoice->order,
             'purchase' => $this->flow->forPurchases(), 'purchase_order' => $this->purchaseOrderNumber(),
             'total' => OkayToPay::money($this->invoices->sum('total')),
             'signature' => $this->fromAddress()->name ?: $this->fromAddress()->address,
-        ]);
+        ]));
     }
 
     public function csv(): string

@@ -73,6 +73,8 @@ class OkayToPayPurchaseTest extends TestCase
 
     private function order(array $overrides = []): Order
     {
+        $supplierId = $overrides['supplier_id'] ?? Supplier::factory()->create()->id;
+
         return Order::factory()->create(array_merge([
             'order_number' => 'ORD-BUY-1',
             'status' => 'ordered',
@@ -80,8 +82,8 @@ class OkayToPayPurchaseTest extends TestCase
             'lease_schedule' => null,
             'quote_total' => 10000.00,
             'quote_confirmed_at' => now(),
-            'supplier_id' => Supplier::factory()->create()->id,
-            'purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-1'])->id,
+            'supplier_id' => $supplierId,
+            'purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-1', 'supplier_id' => $supplierId])->id,
         ], $overrides));
     }
 
@@ -367,7 +369,7 @@ class OkayToPayPurchaseTest extends TestCase
         $first = $this->ingest($order, 'INV-A');
         $second = $this->ingest($order, 'INV-B');
         $third = $this->ingest($order, 'INV-C');
-        $third->update(['purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-2'])->id]);
+        $third->update(['purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-TEST-2', 'supplier_id' => $order->supplier_id])->id]);
         foreach ([$first, $second, $third] as $invoice) {
             $this->accept($invoice->refresh());
         }
@@ -1513,22 +1515,389 @@ class OkayToPayPurchaseTest extends TestCase
         $this->assertApprovalRefused($invoice);
     }
 
-    public function test_the_vendor_is_locked_before_the_first_ordinary_read(): void
+    /** @return array<string, array{array<string, mixed>}> */
+    public static function unsettledApEvidence(): array
+    {
+        return [
+            'entered' => [['ap_status' => 'entered']],
+            'on hold' => [['ap_status' => 'on_hold']],
+            'unknown status' => [['ap_status' => 'Paid?']],
+            'voucher alone' => [['ap_voucher_number' => 'V-1']],
+            'zero amount' => [['ap_paid_amount' => 0]],
+        ];
+    }
+
+    /** @return array<string, array{array<string, mixed>}> */
+    public static function settledApEvidence(): array
+    {
+        return [
+            'scheduled' => [['ap_status' => 'scheduled']],
+            'paid' => [['ap_status' => 'paid']],
+            'partially paid' => [['ap_status' => 'partially_paid']],
+            'voided' => [['ap_status' => 'voided']],
+            'paid date' => [['ap_paid_at' => '2026-09-12']],
+            'paid amount' => [['ap_paid_amount' => 1]],
+            'payment method' => [['ap_payment_method' => 'EFT']],
+            'payment reference' => [['ap_payment_reference' => 'R-1']],
+            'entered with a reference' => [['ap_status' => 'entered', 'ap_payment_reference' => 'R-1']],
+        ];
+    }
+
+    /** @param  array<string, mixed>  $facts */
+    #[DataProvider('unsettledApEvidence')]
+    public function test_unsettled_ap_evidence_holds_and_cannot_be_approved(array $facts): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        $this->setRow($invoice, $facts);
+        $invoice->refresh();
+        $this->assertTrue(app(OkayToPay::class)->applies($invoice));
+
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        $this->assertStringContainsString('Accounts payable already has', implode(' ', $invoice->okp_reasons));
+
+        // With no OK to pay status of its own, it still cannot be approved.
+        $this->setRow($invoice, ['okp_status' => null]);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        try {
+            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
+            $this->fail('Unsettled accounts payable evidence must stop an approval');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('Accounts payable already has', implode(' ', $e->errors()['approval_status']));
+        }
+        Mail::assertNothingSent();
+    }
+
+    /** @param  array<string, mixed>  $facts */
+    #[DataProvider('settledApEvidence')]
+    public function test_a_settled_invoice_never_qualifies(array $facts): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        $this->setRow($invoice, $facts);
+
+        $this->assertFalse(app(OkayToPay::class)->applies($invoice->fresh()));
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+    }
+
+    public function test_a_purchase_already_approved_can_be_resaved_after_ap_enters_it(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $invoice = $this->ingest($this->order());
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        $invoice = app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+
+        config(['leasing.purchase_okp_mode' => 'auto']);
+        $this->setRow($invoice, ['ap_status' => 'entered']);
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved', 'notes' => 'Filed']);
+        $this->assertSame('Filed', $invoice->refresh()->notes);
+    }
+
+    private function breakPurchaseOrder(OrderInvoice $invoice, string $how): void
+    {
+        $po = DB::table('purchase_orders')->where('id', $invoice->order->purchase_order_id);
+        match ($how) {
+            'cancelled' => $po->update(['status' => 'cancelled']),
+            'no supplier' => $po->update(['supplier_id' => null]),
+            'other supplier' => $po->update(['supplier_id' => Supplier::factory()->create()->id]),
+            'line on another' => DB::table('order_items')->where('invoice_id', $invoice->id)
+                ->update(['purchase_order_id' => PurchaseOrder::factory()->create()->id]),
+        };
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function badPurchaseOrders(): array
+    {
+        return [
+            'cancelled' => ['cancelled', 'is cancelled'],
+            'no supplier' => ['no supplier', 'vendor is not confirmed'],
+            'other supplier' => ['other supplier', 'vendor is not confirmed'],
+            'line on another' => ['line on another', 'on another purchase order'],
+        ];
+    }
+
+    #[DataProvider('badPurchaseOrders')]
+    public function test_a_purchase_order_that_does_not_agree_holds_and_cannot_be_approved(string $how, string $reason): void
+    {
+        $invoice = $this->ingest($this->order());
+        $this->breakPurchaseOrder($invoice, $how);
+        app(OkayToPay::class)->consider($invoice->fresh());
+
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        $this->assertStringContainsString($reason, implode(' ', $invoice->okp_reasons));
+
+        $this->setRow($invoice, ['okp_status' => null]);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        try {
+            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
+            $this->fail('A purchase order that does not agree must stop an approval');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString($reason, implode(' ', $e->errors()['approval_status']));
+        }
+    }
+
+    public function test_a_line_with_no_purchase_order_of_its_own_is_not_on_another(): void
+    {
+        $invoice = $this->ingest($this->order());
+        $this->assertNull($invoice->items()->first()->purchase_order_id);
+        $this->accept($invoice);
+
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function changesAfterAClaim(): array
+    {
+        return self::badPurchaseOrders() + [
+            'entered by AP' => ['entered', 'Accounts payable already has'],
+            'paid by AP' => ['paid', 'changed'],
+        ];
+    }
+
+    #[DataProvider('changesAfterAClaim')]
+    public function test_a_change_between_claim_and_handoff_is_caught(string $how, string $reason): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        OkayToPayDelivery::created(fn () => in_array($how, ['entered', 'paid'], true)
+            ? $this->setRow($invoice, ['ap_status' => $how])
+            : $this->breakPurchaseOrder($invoice, $how));
+
+        try {
+            $this->assertSame(0, $this->dispatchDue());
+            Mail::assertNothingSent();
+            $delivery = OkayToPayDelivery::firstOrFail();
+            $this->assertSame('blocked', $delivery->status);
+            $this->assertStringContainsString($reason, $delivery->error);
+        } finally {
+            OkayToPayDelivery::flushEventListeners();
+        }
+    }
+
+    public function test_purchase_order_facts_are_in_the_purchase_fingerprint_only(): void
+    {
+        $evidence = app(OkayToPayAcceptance::class);
+        $purchase = $this->ingest($this->order());
+        $lease = $this->ingest($this->order(self::AS_LEASE + ['order_number' => 'ORD-LEASE-1']), 'INV-LEASE-1');
+
+        foreach ([[$purchase, true], [$lease, false]] as [$invoice, $changes]) {
+            foreach (['cancelled', 'other supplier'] as $how) {
+                $before = $evidence->fingerprint($invoice);
+                $this->breakPurchaseOrder($invoice, $how);
+                $this->assertSame($changes, $before !== $evidence->fingerprint($invoice), $how);
+            }
+        }
+        $this->assertSame(['policy', 'invoice', 'order', 'lines'], array_keys($evidence->snapshot($lease)));
+    }
+
+    public function test_every_fact_is_locked_before_the_first_ordinary_read(): void
     {
         if (DB::getDriverName() !== 'mysql') {
             $this->markTestSkipped('Only MySQL shows the locking reads in its SQL.');
         }
 
-        $invoice = $this->ingest($this->order(self::AS_LEASE));
+        $invoice = $this->ingest($this->order());
         DB::enableQueryLog();
         app(OkayToPayAcceptance::class)->lockFacts($invoice->fresh());
         $queries = collect(DB::getQueryLog())->pluck('query')->skip(1)->values();
         DB::disableQueryLog();
 
-        $plain = $queries->search(fn ($sql) => ! str_contains($sql, 'for update'));
-        $vendor = $queries->search(fn ($sql) => str_contains($sql, 'from `suppliers`') && str_contains($sql, 'for update'));
-        $this->assertNotFalse($vendor);
-        $this->assertLessThan($plain, $vendor);
+        $locked = $queries->takeWhile(fn ($sql) => str_contains($sql, 'for update'))->implode("\n");
+        foreach (['orders', 'suppliers', 'purchase_orders', 'order_items', 'assets', 'order_shipments'] as $table) {
+            $this->assertStringContainsString("from `$table`", $locked);
+        }
+    }
+
+    public function test_a_group_locks_every_invoice_before_checking_the_first(): void
+    {
+        if (DB::getDriverName() !== 'mysql') {
+            $this->markTestSkipped('Only MySQL shows the locking reads in its SQL.');
+        }
+
+        config(['leasing.purchase_okp_group_by_order' => true]);
+        $order = $this->order();
+        $invoices = collect(['INV-A', 'INV-B'])->map(fn ($number) => $this->ingest($order, $number))
+            ->map(fn ($invoice) => $this->accept($invoice->refresh()));
+        $this->travel(1)->seconds();
+        $log = [];
+        OkayToPayDelivery::created(function () use (&$log) {
+            DB::flushQueryLog();
+            DB::enableQueryLog();
+        });
+
+        try {
+            $this->assertSame(2, app(OkayToPay::class)->sendTogether($invoices));
+            $log = collect(DB::getQueryLog())->pluck('query');
+        } finally {
+            DB::disableQueryLog();
+            OkayToPayDelivery::flushEventListeners();
+        }
+        $this->assertTrue($log->contains(fn ($sql) => str_contains($sql, 'from `order_invoices` where `order_invoices`.`id` in (')
+            && str_contains($sql, 'for update')));
+    }
+
+    private const HARMFUL = "x\r\n\r\n# Head\u{2028}| a | b |\u{85}[link](https://outside.test) ![img](https://outside.test/i.png) <b>html</b> **bold** _em_ `code` \\| ~~no~~ &lt;i&gt;\u{202E}\u{0}";
+
+    /** @return array<string, array{string}> */
+    public static function harmfulValues(): array
+    {
+        return [
+            'everything' => [self::HARMFUL],
+            'heading' => ['# Head'],
+            'bullet' => ['- item'],
+            'plus bullet' => ['+ item'],
+            'numbered' => ['1. item'],
+            'numbered with bracket' => ['1) item'],
+            'quote' => ['> quote'],
+            'rule' => ['---'],
+            'underline' => ['==='],
+            'fence' => ['~~~'],
+            'code fence' => ['```'],
+            'indented' => ["\t    code"],
+            'table' => ["a | b\n:- | -:\n1 | 2"],
+            'reference link' => ["[a]: https://outside.test\n\n[a]"],
+            'autolink' => ['<https://outside.test>'],
+            'html comment' => ['<!-- hidden'],
+            'trailing backslash' => ['ends with \\'],
+        ];
+    }
+
+    /** Every value from a record that a purchase email can show. */
+    private function fill(OrderInvoice $invoice, string $value): void
+    {
+        DB::table('suppliers')->where('id', $invoice->order->supplier_id)->update(['name' => $value, 'notes' => $value]);
+        DB::table('orders')->where('id', $invoice->order_id)->update(['order_number' => $value, 'notes' => $value]);
+        DB::table('purchase_orders')->where('id', $invoice->order->purchase_order_id)->update(['po_number' => $value]);
+        DB::table('order_invoices')->where('id', $invoice->id)->update(['invoice_number' => $value, 'notes' => $value]);
+        DB::table('order_items')->where('invoice_id', $invoice->id)->update(['description' => $value]);
+        DB::table('assets')->whereIn('id', $invoice->items()->pluck('item_id'))->update(['serial' => $value]);
+        config(['leasing.purchase_okp_from_name' => str_replace(["\r", "\n", "\0"], ' ', $value)]);
+    }
+
+    private const CUSTOM = <<<'MD'
+    **Template bold** [template link](https://example.test/ok)
+
+    {{invoice.invoice_number}}
+
+    {{{invoice.invoice_number}}}
+
+    {{invoice.notes}}
+
+    {{{order.order_number}}}
+
+    {{order.notes}}
+
+    {{order.supplier.name}}
+
+    {{{supplier.name}}}
+
+    {{supplier.notes}}
+
+    {{purchase_order}}
+
+    {{#each lines}}
+    {{description}}
+
+    {{{serial}}}
+
+    {{/each}}
+
+    | Item | Serial |
+    | :- | :- |
+    {{#each lines}}
+    | {{description}} | {{{serial}}} |
+    {{/each}}
+
+    {{{signature}}}
+    MD;
+
+    /** @return array<int, string> every tag, in order */
+    private function tags(string $html): array
+    {
+        preg_match_all('/<\/?[a-z][a-z0-9]*/i', $html, $matches);
+
+        return $matches[0];
+    }
+
+    #[DataProvider('harmfulValues')]
+    public function test_values_cannot_change_a_purchase_email(string $value): void
+    {
+        $order = $this->order();
+        $invoices = [$this->ingest($order, 'INV-A'), $this->ingest($order, 'INV-B')];
+
+        foreach ([null, self::CUSTOM] as $body) {
+            EmailTemplate::where('key', OkayToPayFlow::PURCHASE)->delete();
+            if ($body) {
+                EmailTemplate::create(['key' => OkayToPayFlow::PURCHASE, 'body' => $body]);
+            }
+            BaseMailable::flushSubjectCache();
+            $build = function (string $text) use ($invoices) {
+                foreach ($invoices as $invoice) {
+                    $this->fill($invoice, $text);
+                }
+                $fresh = collect($invoices)->map(fn ($invoice) => $invoice->fresh());
+
+                return [
+                    'single' => new OkayToPayMail($fresh[0], flow: OkayToPayFlow::purchase()),
+                    'grouped' => new OkayToPayBatchMail($fresh),
+                ];
+            };
+
+            // Each must be rendered before the records change again.
+            $plain = array_map(fn ($mail) => $mail->render(), $build('Plain'));
+            foreach ($build($value) as $kind => $mail) {
+                $html = $mail->render();
+                $subject = $mail->envelope()->subject;
+                $label = $kind.($body ? ', custom' : '');
+
+                $this->assertSame($this->tags($plain[$kind]), $this->tags($html), $label);
+                $this->assertDoesNotMatchRegularExpression('/(href|src)="[^"]*outside\.test/', $html, $label);
+                $this->assertDoesNotMatchRegularExpression('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u', $subject, $label);
+                $this->assertDoesNotMatchRegularExpression('/[\x{85}\x{2028}\x{2029}\x{202E}\x{0}]/u', $html, $label);
+                if ($body) {
+                    $this->assertMatchesRegularExpression('/<strong[^>]*>Template bold/', $html);
+                    $this->assertStringContainsString('href="https://example.test/ok"', $html);
+                }
+            }
+        }
+    }
+
+    public function test_cleaned_values_stay_readable(): void
+    {
+        $invoice = $this->ingest($this->order());
+        $this->fill($invoice, 'MBP 14" 16GB/1TB (A_B) [x] *y* a|b R&D -5 #3 1.5 C:\dir');
+
+        $text = html_entity_decode(strip_tags((new OkayToPayMail($invoice->fresh()))->render()), ENT_QUOTES | ENT_HTML5);
+        $this->assertGreaterThanOrEqual(4, substr_count($text, 'MBP 14" 16GB/1TB (A_B) [x] *y* a|b R&D -5 #3 1.5 C:\dir'));
+    }
+
+    public function test_the_csv_still_holds_the_exact_values_and_stops_formulas(): void
+    {
+        $invoice = $this->ingest($this->order());
+        $this->fill($invoice, '=1+[2]|3');
+
+        $row = str_getcsv(explode("\n", (new OkayToPayMail($invoice->fresh()))->csv())[1], escape: '');
+        $this->assertSame("'=1+[2]|3", $row[0]);
+        $this->assertSame("'=1+[2]|3", $row[3]);
+    }
+
+    public function test_lease_emails_still_show_values_exactly_as_before(): void
+    {
+        $order = $this->order(self::AS_LEASE);
+        $invoices = collect(['INV-A', 'INV-B'])->map(fn ($number) => $this->ingest($order, $number));
+        DB::table('order_items')->update(['description' => '**bold** [link](https://outside.test)']);
+        $invoices = $invoices->map(fn ($invoice) => $invoice->fresh());
+
+        foreach ([new OkayToPayMail($invoices[0]), new OkayToPayBatchMail($invoices)] as $mail) {
+            $html = $mail->render();
+            $this->assertMatchesRegularExpression('/<strong[^>]*>bold/', $html);
+            $this->assertMatchesRegularExpression('/href="https:\/\/outside\.test"/', $html);
+        }
+
+        EmailTemplate::create(['key' => OkayToPayFlow::LEASE, 'body' => '{{#each lines}}{{description}}{{/each}}']);
+        $this->assertMatchesRegularExpression('/<strong[^>]*>bold/', (new OkayToPayMail($invoices[0]))->render());
     }
 
     /** @return array<string, array{string}> */
@@ -1568,6 +1937,15 @@ class OkayToPayPurchaseTest extends TestCase
             'accounts_payable_settled' => $invoice->forceFill(['ap_status' => 'paid'])->save(),
             'leased_asset' => $invoice->items()->first()->item->update(['lease_contract_id' => '700100-009']),
             'handled_as_lease' => DB::table('okay_to_pay_flows')->update(['flow' => OkayToPayFlow::LEASE]),
+            'accounts_payable_entered' => $this->setRow($invoice, ['ap_status' => 'entered']),
+            'accounts_payable_on_hold' => $this->setRow($invoice, ['ap_status' => 'on_hold']),
+            'accounts_payable_unknown_status' => $this->setRow($invoice, ['ap_status' => 'something_else']),
+            'accounts_payable_voucher_only' => $this->setRow($invoice, ['ap_voucher_number' => 'V-1']),
+            'accounts_payable_payment_reference' => $this->setRow($invoice, ['ap_payment_reference' => 'R-1']),
+            'purchase_order_cancelled' => $this->breakPurchaseOrder($invoice, 'cancelled'),
+            'purchase_order_no_supplier' => $this->breakPurchaseOrder($invoice, 'no supplier'),
+            'purchase_order_other_supplier' => $this->breakPurchaseOrder($invoice, 'other supplier'),
+            'line_on_other_purchase_order' => $this->breakPurchaseOrder($invoice, 'line on another'),
             'external_recipient' => config(['leasing.purchase_okp_to' => 'someone@outside.test']),
             'lessor_recipient' => config(['leasing.purchase_okp_cc' => 'lessor@lessor.test']),
             'no_recipient' => config(['leasing.purchase_okp_to' => '']),

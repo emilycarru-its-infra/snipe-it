@@ -55,7 +55,8 @@ class OkayToPayAcceptance
         if (OkayToPayFlow::for($invoice)->forPurchases()) {
             $purchaseOrder = OkayToPayFlow::purchaseOrderFor($invoice);
             $facts['flow'] = OkayToPayFlow::PURCHASE;
-            $facts['purchase_order'] = [$purchaseOrder?->id, $purchaseOrder?->po_number];
+            $facts['purchase_order'] = [$purchaseOrder?->id, $purchaseOrder?->po_number,
+                $purchaseOrder?->status, $purchaseOrder?->supplier_id];
         }
 
         return $facts;
@@ -69,23 +70,25 @@ class OkayToPayAcceptance
     public function lockFacts(OrderInvoice $invoice): void
     {
         $order = Order::whereKey($invoice->order_id)->lockForUpdate()->first();
-        // Any invoice with this vendor and number takes this same lock. It
-        // must come before the first ordinary read: MySQL fixes what those
-        // see at that point, so one made earlier would miss whatever the
-        // other request saved while this one waited.
+        // Every lock on the facts comes before the first ordinary read. MySQL
+        // fixes what those see at that point, so one made earlier would miss
+        // whatever another request saved while this one waited. The vendor's
+        // is the one any invoice with this vendor and number also takes.
         Supplier::whereKey($order?->supplier_id)->lockForUpdate()->first();
-        app(LessorGuard::class)->forgetPrefixes();
-        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
-        $lines = OrderItem::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
-        $ids = $lines->where('item_type', Asset::class)->pluck('item_id')->filter()->unique()->sort()->values();
-        Asset::withTrashed()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
-        OrderShipment::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
-        $flow = OkayToPayFlow::for($invoice, $order);
-        $lessor = $flow->lessor();
-        if ($flow->forPurchases()) {
+        // A lease is on a schedule, and a purchase never is.
+        if (blank($order?->lease_schedule)) {
             PurchaseOrder::whereIn('id', array_filter([$invoice->purchase_order_id, $order?->purchase_order_id]))
                 ->orderBy('id')->lockForUpdate()->get();
         }
+        OrderShipment::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
+        $lines = OrderItem::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
+        $ids = $lines->where('item_type', Asset::class)->pluck('item_id')->filter()->unique()->sort()->values();
+        // Last, because loading an asset also loads records it belongs to.
+        Asset::withTrashed()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
+        app(LessorGuard::class)->forgetPrefixes();
+        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
+        $flow = OkayToPayFlow::for($invoice, $order);
+        $lessor = $flow->lessor();
         Supplier::whereIn('id', array_filter([$order?->supplier_id, $lessor?->id]))->orderBy('id')->lockForUpdate()->get();
         EmailTemplate::where('key', $flow->key)->lockForUpdate()->first();
     }

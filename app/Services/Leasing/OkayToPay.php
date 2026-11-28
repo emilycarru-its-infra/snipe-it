@@ -161,12 +161,13 @@ class OkayToPay
         }
 
         // Ordinary approval of a purchase invoice must not change until this
-        // is switched on. One accounts payable has already dealt with has
-        // nothing left to authorize. With nobody to tell, it is held.
+        // is switched on. One accounts payable has settled has nothing left
+        // to authorize. One with nobody to tell, or that accounts payable has
+        // started on, is held by mismatches().
         if ($flow->forPurchases()) {
             return $flow->mode() !== 'off'
                 && ! $invoice->isAdjustment()
-                && ! $this->settledByAccountsPayable($invoice);
+                && AccountsPayableState::of($invoice) !== AccountsPayableState::Settled;
         }
 
         // Another lessor's lease is not ours to sign off to this one. A
@@ -184,14 +185,6 @@ class OkayToPay
         return ! $invoice->isAdjustment()
             && filled($order->lease_schedule)
             && in_array($order->funding_account, Preferences::get('leasing.okp_funding_accounts'), true);
-    }
-
-    /** Scheduled, paid, part paid or voided, as the finance system reports it. */
-    private function settledByAccountsPayable(OrderInvoice $invoice): bool
-    {
-        return in_array($invoice->ap_status, ['scheduled', 'paid', 'partially_paid', 'voided'], true)
-            || $invoice->ap_paid_at !== null
-            || (float) $invoice->ap_paid_amount > 0;
     }
 
     /**
@@ -351,13 +344,47 @@ class OkayToPay
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_no_recipient');
         }
 
-        if (blank(OkayToPayFlow::purchaseOrderFor($invoice)?->po_number)) {
-            $reasons[] = trans('admin/purchase-orders/general.okp_reason_no_purchase_order');
+        if (AccountsPayableState::of($invoice) === AccountsPayableState::Unsettled) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_ap_unsettled');
         }
+
+        $reasons = array_merge($reasons, $this->purchaseOrderMismatches($invoice));
 
         $key = OkayToPayHistory::identityKey($invoice->order?->supplier_id, $invoice->invoice_number);
         if ($key && OkayToPayDelivery::where('invoice_key', $key)->where('invoice_id', '!=', $invoice->id)->exists()) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_delivery_reserved');
+        }
+
+        return $reasons;
+    }
+
+    /**
+     * The purchase order accounts payable would pay against must exist, be in
+     * force, be with the order's vendor and cover every billed line. A line
+     * that names no purchase order is taken to be on the invoice's.
+     *
+     * @return array<int, string>
+     */
+    private function purchaseOrderMismatches(OrderInvoice $invoice): array
+    {
+        $purchaseOrder = OkayToPayFlow::purchaseOrderFor($invoice);
+        if (! $purchaseOrder || blank($purchaseOrder->po_number)) {
+            return [trans('admin/purchase-orders/general.okp_reason_no_purchase_order')];
+        }
+
+        $reasons = [];
+        $number = ['po' => $purchaseOrder->po_number];
+
+        if ($purchaseOrder->status === 'cancelled') {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_po_cancelled', $number);
+        }
+
+        if (! $purchaseOrder->supplier_id || (int) $purchaseOrder->supplier_id !== (int) $invoice->order?->supplier_id) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_po_vendor', $number);
+        }
+
+        if ($invoice->items->contains(fn ($line) => $line->purchase_order_id && (int) $line->purchase_order_id !== (int) $purchaseOrder->id)) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_po_line', $number);
         }
 
         return $reasons;
@@ -531,6 +558,7 @@ class OkayToPay
         }
         $batch = DB::transaction(function () use ($invoices) {
             Order::whereKey($invoices->first()->order_id)->lockForUpdate()->first();
+            OrderInvoice::whereKey($invoices->pluck('id')->all())->orderBy('id')->lockForUpdate()->get();
             $reservations = [];
             foreach ($invoices->sortBy('id') as $invoice) {
                 if ($reservation = $this->reserve($invoice)) {
@@ -555,6 +583,9 @@ class OkayToPay
         [$reservations, $mail] = $batch;
         $sent = DB::transaction(function () use ($reservations, $mail) {
             Order::whereKey($reservations[0][0]->order_id)->lockForUpdate()->first();
+            // All of them before the first is checked: a change to a later
+            // one made after that would otherwise go unseen.
+            OrderInvoice::whereKey(array_map(fn ($row) => $row[0]->id, $reservations))->orderBy('id')->lockForUpdate()->get();
             $members = [];
             $blocked = [];
             foreach ($reservations as [$invoice, $delivery, $to, $cc]) {
@@ -609,6 +640,8 @@ class OkayToPay
         return DB::transaction(function () use ($invoice) {
             Order::whereKey($invoice->order_id)->lockForUpdate()->first();
             $current = OrderInvoice::whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+            // First, so every check below sees what is saved now.
+            app(OkayToPayAcceptance::class)->lockFacts($current);
             if ($current->okp_status === self::SENT || $current->okp_sent_at
                 || ($current->okp_status === null && $current->approval_status === 'approved') || OkayToPayDelivery::where('invoice_id', $current->id)->exists()) {
                 return null;
@@ -616,7 +649,6 @@ class OkayToPay
             Preferences::flush();
             SupplierAccounts::flush();
             app(LessorGuard::class)->forgetPrefixes();
-            app(OkayToPayAcceptance::class)->lockFacts($current);
             $flow = OkayToPayFlow::for($current);
             if (! in_array($current->okp_status, [self::QUEUED, self::HELD], true) || $flow->mode() === 'off' || ! $this->applies($current)) {
                 $this->hold($current, [$flow->ineligibleReason()]);

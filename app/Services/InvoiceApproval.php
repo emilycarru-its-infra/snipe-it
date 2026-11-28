@@ -53,7 +53,9 @@ class InvoiceApproval
                 throw ValidationException::withMessages(['approval_status' => $conflict]);
             }
 
+            // A purchase already approved authorizes nothing new when saved again.
             if ($status === 'approved' && $invoice->okp_status !== OkayToPay::SENT
+                && ! ($invoice->isApproved() && OkayToPayFlow::for($invoice)->forPurchases())
                 && ($invoice->okp_status !== null || $okp->applies($invoice))) {
                 $reasons = $okp->mismatches($invoice);
                 if (OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
