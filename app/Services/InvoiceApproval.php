@@ -45,12 +45,11 @@ class InvoiceApproval
             $evidence->lockFacts($invoice);
 
             // Before anything that depends on settings or on this row's own
-            // OK to pay: approving it would have a second payer pay it. An
+            // OK to pay: approving it could have a second payer pay it. An
             // approval already given can still be saved again.
-            if ($status === 'approved' && ! $invoice->isApproved() && OkayToPayFlow::handledForOtherPayer($invoice)) {
-                throw ValidationException::withMessages([
-                    'approval_status' => trans('admin/purchase-orders/general.okp_reason_other_flow'),
-                ]);
+            if ($status === 'approved' && ! $invoice->isApproved()
+                && $conflict = OkayToPayFlow::approvalConflict($invoice)) {
+                throw ValidationException::withMessages(['approval_status' => $conflict]);
             }
 
             if ($status === 'approved' && $invoice->okp_status !== OkayToPay::SENT

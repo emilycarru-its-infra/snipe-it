@@ -61,24 +61,49 @@ final class OkayToPayFlow
     }
 
     /**
-     * The payer the order alone points to, whatever has been recorded.
-     * for() answers with the lease rules once the lease flow has handled an
-     * invoice, so its answer can never disagree with a lease record. Checking
-     * for a conflict has to start from here instead.
+     * Who the order clearly says pays it, or null when it does not say.
+     *
+     * Only for deciding whether a handled invoice may be newly approved, so
+     * each answer needs positive evidence: an active account of that kind and
+     * payee, under its exact key, and a schedule that agrees. The OK to pay
+     * funding lists are no evidence. They choose which invoices get an email,
+     * not who pays them. for() is what decides the sending rules.
      */
-    public static function fromOrder(?Order $order): self
+    public static function payerOf(?Order $order): ?string
     {
-        return self::isPurchase($order) ? self::purchase() : self::lease();
+        $account = SupplierAccounts::activeRecord($order?->funding_account);
+
+        return match (true) {
+            $order === null, $account === null => null,
+            $account->kind === 'purchase' && $account->payee === 'ecu' && blank($order->lease_schedule) => self::PURCHASE,
+            $account->kind === 'lease' && $account->payee === 'csi'
+                && app(LessorGuard::class)->lessorForContract($order->lease_schedule) !== null => self::LEASE,
+            default => null,
+        };
     }
 
     /**
-     * Whether the order points to one payer and the other flow has already
-     * handled this invoice, or its vendor and number. Holds whatever either
-     * flow's settings are now.
+     * Why an invoice may not be newly approved, or null if this has nothing
+     * against it. Once either flow has handled it, or its vendor and number,
+     * every record must match who its order clearly says pays. An unclear
+     * order matches nothing, and records from both flows never agree. Does
+     * not depend on either flow's settings or the invoice's own status.
      */
-    public static function handledForOtherPayer(OrderInvoice $invoice): bool
+    public static function approvalConflict(OrderInvoice $invoice): ?string
     {
-        return self::fromOrder($invoice->order)->conflictsWith($invoice);
+        $flows = self::handled($invoice, $invoice->order)->distinct()->pluck('flow');
+        if ($flows->isEmpty()) {
+            return null;
+        }
+
+        $payer = self::payerOf($invoice->order);
+        if ($flows->every(fn (string $flow) => $flow === $payer)) {
+            return null;
+        }
+
+        return trans('admin/purchase-orders/general.'.($payer === null && $flows->count() === 1
+            ? 'okp_reason_payer_unclear'
+            : 'okp_reason_other_flow'));
     }
 
     /**
