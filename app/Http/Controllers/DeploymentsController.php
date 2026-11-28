@@ -405,8 +405,7 @@ class DeploymentsController extends Controller
             'show' => 'required|boolean',
         ]);
 
-        Location::whereKey((int) $request->input('location_id'))
-            ->update(['show_in_storage' => $request->boolean('show')]);
+        app(StorageInventory::class)->showRoom((int) $request->input('location_id'), $request->boolean('show'));
 
         return redirect()->route('deployments.storage')
             ->with('success', trans($request->boolean('show')
@@ -560,69 +559,34 @@ class DeploymentsController extends Controller
     {
         $this->authorize('deployments.view');
 
-        $inventory = app(StorageInventory::class);
-        $stagedItems = $inventory->stagedItems();
-
-        // Grouped by where the device is actually staged: its own location, or
-        // failing that its wave's. Configuring the wave is the normal act, so
-        // items inherit from it rather than each needing to be set by hand.
-        $byLocation = $stagedItems->groupBy(fn ($item) => $item->storageLocationId());
-
-        // Every room that either declares a capacity OR actually holds a
-        // staged device. Filtering on capacity alone made a device staged
-        // into an uncapped room vanish from the page entirely.
-        $locations = Location::query()
-            ->where(fn ($q) => $q->whereNotNull('storage_capacity')
-                ->orWhereIn('id', $byLocation->keys()->filter()->all()))
-            ->orderBy('name')
-            ->get();
-
-        // Unassigned: staged items with no storage location.
-        $unassignedItems = $byLocation->get(null, collect());
-        $unassigned = $this->storageRow(
-            trans('admin/deployments/general.storage_unassigned'),
-            null,
-            $unassignedItems,
-            null,
-        );
-
-        // The shelf itself, grouped by home location; holding rooms flagged
-        // from this page stand as tables even when empty.
-        $inStorageAssets = $inventory->shelfAssets();
-        $assetsByLocation = $inStorageAssets->groupBy(fn ($a) => $a->rtd_location_id ?: 0);
-
-        // One set of rooms: flagged storage rooms, rooms holding shelf
-        // stock, rooms with a declared capacity, and rooms where wave
-        // devices are physically staged. Physical presence is one truth,
-        // told once, per room.
-        $holdingLocations = Location::query()
-            ->where(fn ($q) => $q->where('show_in_storage', true)
-                ->orWhereNotNull('storage_capacity')
-                ->orWhereIn('id', $assetsByLocation->keys()->filter()->all())
-                ->orWhereIn('id', $byLocation->keys()->filter()->all()))
-            ->orderBy('name')
-            ->get();
+        $overview = app(StorageInventory::class)->overview();
+        $unassignedItems = $overview['staged']->get(0, collect());
 
         return view('reports.deployments.storage', [
-            'unassigned' => $unassigned,
-            'stagedByLocation' => $byLocation,
-            'holdingLocations' => $holdingLocations,
-            'assetsByLocation' => $assetsByLocation,
+            'unassignedItems' => $unassignedItems,
+            'stagedByLocation' => $overview['staged'],
+            'holdingLocations' => $overview['rooms'],
+            'assetsByLocation' => $overview['shelf'],
             'unassignedCount' => $unassignedItems->count(),
             // Everything the Config panel edits. Which rooms are storage and
             // where a wave stages are both settings, not code, and they belong
             // on the page whose numbers they decide.
-            'configRooms' => $locations,
-            'configWaves' => DeploymentWave::query()
-                ->where(fn ($q) => $q->whereNull('wave_state')->orWhere('wave_state', '!=', 'done'))
-                ->ordered()
-                ->get(),
-            'allLocations' => Location::orderBy('name')->get(['id', 'name']),
-        ] + $this->reconciliationData($request));
+            'configRooms' => $overview['configRooms'],
+            'configWaves' => $overview['configWaves'],
+        ] + $this->reconciliationData($request, 'deployments.storage'));
     }
 
-    /** The reconciliation table under the rooms, narrowed by its own filters. */
-    private function reconciliationData(Request $request): array
+    /** The reconciliation table on its own, for the people working through it. */
+    public function reconciliation(Request $request)
+    {
+        $this->authorize('deployments.view');
+
+        return view('reports.deployments.reconciliation',
+            $this->reconciliationData($request, 'deployments.storage.reconciliation'));
+    }
+
+    /** The reconciliation table and its filters, whose links stay on $page. */
+    private function reconciliationData(Request $request, string $page): array
     {
         $reconciliation = app(InventoryReconciliation::class);
         $rounds = $reconciliation->rounds();
@@ -636,6 +600,8 @@ class DeploymentsController extends Controller
             'checkRound' => $round,
             'checkState' => $state,
             'checkKind' => $kind,
+            'checkPage' => $page,
+            'allLocations' => Location::orderBy('name')->get(['id', 'name']),
             'allStatuses' => Statuslabel::orderBy('name')->get(['id', 'name']),
         ];
     }
@@ -661,54 +627,10 @@ class DeploymentsController extends Controller
             'waves.*' => 'nullable|integer|exists:locations,id',
         ]);
 
-        // Last row wins if somebody picks the same room twice — one capacity
-        // per room is the only thing the column can mean.
-        $rooms = collect($validated['rooms'] ?? [])
-            ->filter(fn ($row) => filled($row['location_id'] ?? null) && filled($row['capacity'] ?? null))
-            ->mapWithKeys(fn ($row) => [(int) $row['location_id'] => (int) $row['capacity']]);
-
-        Location::whereNotNull('storage_capacity')
-            ->whereNotIn('id', $rooms->keys()->all() ?: [0])
-            ->update(['storage_capacity' => null]);
-
-        foreach ($rooms as $locationId => $capacity) {
-            Location::whereKey($locationId)->update(['storage_capacity' => $capacity]);
-        }
-
-        foreach ($validated['waves'] ?? [] as $waveId => $locationId) {
-            DeploymentWave::whereKey((int) $waveId)->update(['storage_location_id' => $locationId ?: null]);
-        }
+        app(StorageInventory::class)->saveConfig($validated['rooms'] ?? [], $validated['waves'] ?? []);
 
         return redirect()->route('deployments.storage')
             ->with('success', trans('admin/deployments/general.storage_config_saved'));
-    }
-
-    /** Build one storage row: capacity, staged count, fill %, bar tone, items. */
-    private function storageRow(string $name, ?int $capacity, $items, ?Location $location): array
-    {
-        $count = $items->count();
-        $pct = ($capacity && $capacity > 0) ? min(100, (int) round($count / $capacity * 100)) : 0;
-
-        if (! $capacity) {
-            $tone = 'progress-bar-aqua';
-        } elseif ($count > $capacity) {
-            $tone = 'progress-bar-danger';
-        } elseif ($pct >= 85) {
-            $tone = 'progress-bar-yellow';
-        } else {
-            $tone = 'progress-bar-green';
-        }
-
-        return [
-            'location' => $location,
-            'name' => $name,
-            'capacity' => $capacity,
-            'count' => $count,
-            'pct' => $pct,
-            'tone' => $tone,
-            'over' => $capacity ? max(0, $count - $capacity) : 0,
-            'items' => $items,
-        ];
     }
 
     /*

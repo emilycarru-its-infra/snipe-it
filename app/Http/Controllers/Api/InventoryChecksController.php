@@ -13,8 +13,8 @@ use Illuminate\Support\Collection;
 use InvalidArgumentException;
 
 /**
- * Physical inventory checks over the API: read them, start a round, confirm
- * one, and take the display sync's list of monitors to look at.
+ * Physical inventory checks over the API: every action on the page,
+ * and the display sync's list of monitors to look at.
  */
 class InventoryChecksController extends Controller
 {
@@ -58,16 +58,33 @@ class InventoryChecksController extends Controller
 
         $data = $request->validate(WebInventoryChecksController::confirmRules($request));
 
-        try {
-            $this->reconciliation->confirm($check, $data['field'], (int) $data['value'],
-                isset($data['expected']) ? (int) $data['expected'] : null, $request->user());
-        } catch (InvalidArgumentException $e) {
-            return response()->json(Helper::formatStandardApiResponse('error', null, $e->getMessage()));
-        }
+        return $this->answer(fn () => $this->reconciliation->confirm($check, $data['field'], (int) $data['value'],
+            isset($data['expected']) ? (int) $data['expected'] : null, $request->user()), $check);
+    }
 
-        $row = $this->reconciliation->present(new Collection([$check->fresh(['asset.model'])]))->first();
+    public function reopen(InventoryCheck $check): JsonResponse
+    {
+        $this->authorize('deployments.edit');
 
-        return response()->json(Helper::formatStandardApiResponse('success', $this->json($row), null));
+        return $this->answer(fn () => $this->reconciliation->reopen($check), $check);
+    }
+
+    public function sameDisplay(Request $request, InventoryCheck $check): JsonResponse
+    {
+        $this->authorize('deployments.edit');
+
+        $data = $request->validate(['asset_id' => 'required|integer|exists:assets,id']);
+
+        return $this->answer(fn () => $this->reconciliation->sameDisplay($check, (int) $data['asset_id'], $request->user()), $check);
+    }
+
+    public function closeDisplay(Request $request, InventoryCheck $check): JsonResponse
+    {
+        $this->authorize('deployments.edit');
+
+        $data = $request->validate(['notes' => 'required|string|max:2000']);
+
+        return $this->answer(fn () => $this->reconciliation->closeDisplay($check, $data['notes'], $request->user()), $check);
     }
 
     public function displays(Request $request): JsonResponse
@@ -93,6 +110,19 @@ class InventoryChecksController extends Controller
             'pending' => (clone $checks)->pending()->count(),
             'done' => (clone $checks)->done()->count(),
         ], null));
+    }
+
+    private function answer(callable $action, InventoryCheck $check): JsonResponse
+    {
+        try {
+            $action();
+        } catch (InvalidArgumentException $e) {
+            return response()->json(Helper::formatStandardApiResponse('error', null, $e->getMessage()));
+        }
+
+        $row = $this->reconciliation->present(new Collection([$check->fresh(['asset.model'])]))->first();
+
+        return response()->json(Helper::formatStandardApiResponse('success', $this->json($row), null));
     }
 
     /** @param  array<string, mixed>  $row */

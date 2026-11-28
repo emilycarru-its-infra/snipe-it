@@ -25,7 +25,7 @@ class InventoryChecksController extends Controller
         $data = $request->validate(['round' => 'required|string|max:100']);
         $added = $this->reconciliation->start(trim($data['round']));
 
-        return redirect()->to(route('deployments.storage', ['check_round' => trim($data['round'])]).'#reconciliation')
+        return redirect()->to(route('deployments.storage.reconciliation', ['check_round' => trim($data['round'])]))
             ->with('success', trans('admin/deployments/general.recon_started', ['count' => $added, 'round' => $data['round']]));
     }
 

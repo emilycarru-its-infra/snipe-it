@@ -307,4 +307,106 @@ class InventoryReconciliationTest extends TestCase
         $this->actingAsForApi($viewer)
             ->postJson(route('api.deployments.checks.displays'), ['displays' => []])->assertForbidden();
     }
+
+    public function test_the_reconciliation_page_shows_only_the_table_and_keeps_its_filters()
+    {
+        $this->shelfAsset('SHELF-1');
+        $this->startRound();
+
+        $this->actingAs($this->admin, 'web')->get(route('deployments.storage.reconciliation'))
+            ->assertOk()
+            ->assertSee('data-check-id', false)
+            ->assertSee('deployments/storage/reconciliation?check_state=done', false)
+            ->assertDontSee('id="shelf"', false);
+        $this->actingAs(User::factory()->create(), 'web')
+            ->get(route('deployments.storage.reconciliation'))->assertForbidden();
+    }
+
+    public function test_a_display_row_offers_each_monitor_already_in_inventory()
+    {
+        $held = Asset::factory()->create(['asset_tag' => 'HELD-1', 'serial' => 'label-one']);
+        $other = Asset::factory()->create(['asset_tag' => 'HELD-2', 'serial' => 'label-two']);
+        $this->reportDisplay('reported-serial', [$held->id, $other->id]);
+
+        $this->actingAs($this->admin, 'web')->get(route('deployments.storage.reconciliation'))
+            ->assertOk()
+            ->assertSee('HELD-1 (label-one)')
+            ->assertSee('HELD-2 (label-two)')
+            ->assertSee('Desk computer');
+    }
+
+    public function test_every_check_action_works_over_the_api()
+    {
+        $this->shelfAsset('SHELF-1');
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->actingAsForApi($this->admin);
+        foreach (['location' => $this->room->id, 'status' => $this->active->id] as $field => $id) {
+            $this->postJson(route('api.deployments.checks.confirm', $check), ['field' => $field, 'value' => $id, 'expected' => $id]);
+        }
+        $this->assertNotNull($check->fresh()->completed_at);
+        $this->postJson(route('api.deployments.checks.reopen', $check))
+            ->assertOk()->assertJsonPath('payload.state', 'pending');
+
+        $held = Asset::factory()->create(['serial' => 'label-serial']);
+        $this->reportDisplay('reported-serial', [$held->id]);
+        $display = InventoryCheck::where('serial', 'REPORTED-SERIAL')->firstOrFail();
+        $this->postJson(route('api.deployments.checks.same', $display), ['asset_id' => $held->id])
+            ->assertOk()->assertJsonPath('payload.state', 'done');
+
+        $this->reportDisplay('another-serial');
+        $display = InventoryCheck::where('serial', 'ANOTHER-SERIAL')->firstOrFail();
+        $this->postJson(route('api.deployments.checks.close', $display), ['notes' => 'Personal monitor'])
+            ->assertOk()->assertJsonPath('payload.notes', 'Personal monitor');
+    }
+
+    public function test_storage_reads_and_moves_over_the_api()
+    {
+        $to = Location::factory()->create(['name' => 'Room B']);
+        $shelf = $this->shelfAsset('SHELF-1');
+        $lost = $this->shelfAsset('NO-ROOM');
+        Asset::whereKey($lost->id)->update(['rtd_location_id' => null]);
+        $item = $this->stagedItem($this->shelfAsset('STAGED-1'));
+
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.storage.index'))
+            ->assertOk()
+            ->assertJsonPath('payload.shelf_total', 2)
+            ->assertJsonPath('payload.unassigned.shelf.0.asset_tag', 'NO-ROOM')
+            ->assertJsonPath('payload.unassigned.staged.0.item_id', $item->id);
+
+        $this->postJson(route('api.deployments.storage.move'), ['asset_id' => $shelf->id, 'location_id' => $to->id])
+            ->assertJsonPath('status', 'success')->assertJsonPath('payload.location_id', $to->id);
+        $this->postJson(route('api.deployments.storage.stage-move'), ['item_ids' => [$item->id], 'location_id' => $to->id])
+            ->assertJsonPath('payload.moved', 1);
+        $this->assertContains('Moved to another storage room.', $this->notes($shelf));
+        $this->assertEquals($to->id, $item->fresh()->storage_location_id);
+
+        Asset::whereKey($shelf->id)->update(['assigned_to' => $this->admin->id, 'assigned_type' => User::class]);
+        $this->postJson(route('api.deployments.storage.move'), ['asset_id' => $shelf->id, 'location_id' => $this->room->id])
+            ->assertJsonPath('status', 'error');
+        $this->assertEquals($to->id, $shelf->fresh()->rtd_location_id);
+    }
+
+    public function test_storage_rooms_are_configured_over_the_api()
+    {
+        $wave = DeploymentWave::create(['name' => 'Intake', 'fiscal_year' => 'FY2026-27']);
+        $this->actingAsForApi($this->admin);
+
+        $this->putJson(route('api.deployments.storage.room', $this->room), ['show' => true])
+            ->assertJsonPath('payload.show_in_storage', true);
+        $this->putJson(route('api.deployments.storage.config'), [
+            'rooms' => [['location_id' => $this->room->id, 'capacity' => 20]],
+            'waves' => [$wave->id => $this->room->id],
+        ])->assertJsonPath('status', 'success');
+        $this->assertEquals(20, $this->room->fresh()->storage_capacity);
+        $this->assertEquals($this->room->id, $wave->fresh()->storage_location_id);
+
+        // Leaving the list out changes nothing.
+        $this->putJson(route('api.deployments.storage.config'), [])->assertJsonPath('status', 'error');
+        $this->assertEquals(20, $this->room->fresh()->storage_capacity);
+
+        $viewer = User::factory()->create(['permissions' => json_encode(['deployments.view' => '1'])]);
+        $this->actingAsForApi($viewer)->getJson(route('api.deployments.storage.index'))->assertOk();
+        $this->putJson(route('api.deployments.storage.config'), ['rooms' => []])->assertForbidden();
+    }
 }
