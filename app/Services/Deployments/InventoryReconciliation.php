@@ -1,0 +1,373 @@
+<?php
+
+namespace App\Services\Deployments;
+
+use App\Models\Asset;
+use App\Models\DeploymentItem;
+use App\Models\InventoryCheck;
+use App\Models\Location;
+use App\Models\Statuslabel;
+use App\Models\User;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+
+/**
+ * Physical inventory reconciliation.
+ *
+ * A round lists every device the storage page shows when it starts. A
+ * storage check is done only when both its location and its status have been
+ * reviewed in person and match the record. A value that changes before the
+ * other half is confirmed has to be looked at again.
+ *
+ * Display checks come from the display sync, which reports monitors only a
+ * look at the desk can identify. Either answer ends with an asset carrying
+ * the serial the monitor reports, so that is what completes one. A check
+ * missing from a later report stays pending: the computer may just be off.
+ */
+class InventoryReconciliation
+{
+    public function __construct(private StorageInventory $storage) {}
+
+    /**
+     * Add every device now in storage to the round. Running it again for the
+     * same round adds only devices that are not in it yet.
+     */
+    public function start(string $round): int
+    {
+        $ids = $this->storage->stagedItems()->pluck('asset_id')
+            ->merge($this->storage->shelfAssets()->pluck('id'))
+            ->filter()
+            ->unique();
+
+        return $ids->filter(fn ($id) => InventoryCheck::firstOrCreate(
+            ['round' => $round, 'asset_id' => $id],
+            ['kind' => InventoryCheck::STORAGE],
+        )->wasRecentlyCreated)->count();
+    }
+
+    /** @return Collection<int, string> Round names, newest first. */
+    public function rounds(): Collection
+    {
+        return InventoryCheck::query()
+            ->where('kind', InventoryCheck::STORAGE)
+            ->groupBy('round')
+            ->orderByRaw('MIN(id) DESC')
+            ->pluck('round');
+    }
+
+    /**
+     * Checks for the page and the API, with how many are pending and done
+     * under the same kind and round. Display checks belong to no round, so
+     * they show beside any of them.
+     *
+     * @return array{rows: Collection<int, array<string, mixed>>, pending: int, done: int}
+     */
+    public function listing(string $state, string $kind, ?string $round): array
+    {
+        $base = InventoryCheck::query()
+            ->where(fn ($q) => $q->where('kind', InventoryCheck::DISPLAY)
+                ->orWhere(fn ($q) => $q->where('kind', InventoryCheck::STORAGE)->where('round', $round)))
+            ->when(in_array($kind, InventoryCheck::KINDS, true), fn ($q) => $q->where('kind', $kind));
+
+        $checks = (clone $base)
+            ->when($state === 'pending', fn ($q) => $q->pending())
+            ->when($state === 'done', fn ($q) => $q->done())
+            ->with(['asset.model', 'locationConfirmer', 'statusConfirmer', 'completer'])
+            ->get();
+
+        return [
+            'rows' => $this->present($checks),
+            'pending' => (clone $base)->pending()->count(),
+            'done' => (clone $base)->done()->count(),
+        ];
+    }
+
+    /**
+     * @param  Collection<int, InventoryCheck>  $checks
+     * @return Collection<int, array<string, mixed>>
+     */
+    public function present(Collection $checks): Collection
+    {
+        $staged = $this->stagedByAsset($checks->pluck('asset_id'));
+        $locations = Location::withTrashed()->pluck('name', 'id');
+        $statuses = Statuslabel::withTrashed()->pluck('name', 'id');
+        $held = Asset::query()
+            ->whereIn('id', $checks->flatMap(fn (InventoryCheck $check) => $check->details['held_asset_ids'] ?? [])->unique())
+            ->get(['id', 'asset_tag', 'serial', 'assigned_to'])
+            ->keyBy('id');
+
+        return $checks
+            ->map(fn (InventoryCheck $check): array => $this->presentOne($check, $staged, $locations, $statuses, $held))
+            ->sortBy(fn (array $row) => [
+                $row['check']->kind === InventoryCheck::DISPLAY ? 1 : 0,
+                $row['fields']['location']['name'] ?? '',
+                $row['asset']->asset_tag ?? $row['check']->serial ?? '',
+            ])->values();
+    }
+
+    /**
+     * @param  Collection<int, DeploymentItem>  $staged
+     * @param  Collection<int, string>  $locations
+     * @param  Collection<int, string>  $statuses
+     * @param  Collection<int, Asset>  $held
+     * @return array<string, mixed>
+     */
+    private function presentOne(InventoryCheck $check, Collection $staged, Collection $locations, Collection $statuses, Collection $held): array
+    {
+        $asset = $check->asset;
+        $row = ['check' => $check, 'asset' => $asset, 'fields' => [], 'held' => collect()];
+
+        if ($check->kind === InventoryCheck::DISPLAY) {
+            $row['held'] = collect($check->details['held_asset_ids'] ?? [])
+                ->map(fn ($id) => $held->get($id))->filter()->values();
+
+            return $row;
+        }
+
+        $current = [
+            'location' => $asset ? $this->currentLocationId($asset, $staged->get($asset->id)) : null,
+            'status' => $asset ? (int) $asset->status_id : null,
+        ];
+        foreach ($current as $field => $id) {
+            $recorded = $check->{$field.'_confirmed_at'} ? $check->{$field.'_id'} : null;
+            // A finished check keeps what was confirmed; an open one is
+            // only confirmed while the record still agrees.
+            $confirmed = $recorded !== null && ($check->isDone() || $recorded === $id);
+            $shown = $confirmed ? $recorded : $id;
+            $row['fields'][$field] = [
+                'id' => $shown,
+                'name' => $field === 'location' ? $locations->get($shown) : $statuses->get($shown),
+                'confirmed' => $confirmed,
+                'by' => $confirmed ? $check->{$field.'Confirmer'}?->display_name : null,
+                'at' => $confirmed ? $check->{$field.'_confirmed_at'} : null,
+            ];
+        }
+
+        return $row;
+    }
+
+    /**
+     * The wave rows holding these devices in storage, by asset id.
+     *
+     * @param  iterable<int, int|null>  $assetIds
+     * @return Collection<int, DeploymentItem>
+     */
+    public function stagedByAsset(iterable $assetIds): Collection
+    {
+        return DeploymentItem::query()
+            ->with('wave')
+            ->inStorage()
+            ->whereIn('asset_id', collect($assetIds)->filter()->unique()->values())
+            ->orderByDesc('id')
+            ->get()
+            ->keyBy('asset_id');
+    }
+
+    /** Where the record says the device is: its staging room, or its own location. */
+    public function currentLocationId(Asset $asset, ?DeploymentItem $staged): ?int
+    {
+        $id = $staged
+            ? $staged->storageLocationId()
+            : ($asset->assigned_to ? $asset->location_id : $asset->rtd_location_id);
+
+        return $id ? (int) $id : null;
+    }
+
+    /**
+     * Confirm the location or the status, correcting the record first when
+     * the device was found with something else. `$expected` is the value the
+     * person was looking at; if the record has moved on, nothing is written.
+     */
+    public function confirm(InventoryCheck $check, string $field, int $value, ?int $expected, User $user): InventoryCheck
+    {
+        return DB::transaction(function () use ($check, $field, $value, $expected, $user) {
+            $check = InventoryCheck::whereKey($check->id)->lockForUpdate()->firstOrFail();
+            $asset = Asset::whereKey($check->asset_id)->lockForUpdate()->first();
+
+            if ($check->kind !== InventoryCheck::STORAGE || $check->isDone() || ! $asset) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_not_open'));
+            }
+
+            $staged = $this->stagedByAsset([$asset->id])->get($asset->id);
+            $current = $field === 'location'
+                ? $this->currentLocationId($asset, $staged)
+                : (int) $asset->status_id;
+
+            if ($current !== $expected) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_stale'));
+            }
+
+            if ($value !== $current) {
+                $field === 'location'
+                    ? $this->correctLocation($asset, $staged, $value)
+                    : $this->correctStatus($asset, $value, $user);
+            }
+
+            $check->fill([
+                $field.'_id' => $value,
+                $field.'_confirmed_at' => now(),
+                $field.'_confirmed_by' => $user->id,
+            ]);
+            $this->settle($check, $asset->refresh(), $user);
+            $check->save();
+
+            $this->storage->log($asset->id, trans('admin/deployments/general.recon_log_'.$field, [
+                'round' => $check->round,
+                'value' => $field === 'location' ? Location::find($value)?->name : Statuslabel::find($value)?->name,
+            ]));
+
+            return $check;
+        });
+    }
+
+    /** Send a check back to be looked at again. */
+    public function reopen(InventoryCheck $check): void
+    {
+        $check->update([
+            'location_id' => null, 'location_confirmed_at' => null, 'location_confirmed_by' => null,
+            'status_id' => null, 'status_confirmed_at' => null, 'status_confirmed_by' => null,
+            'completed_at' => null, 'completed_by' => null,
+        ]);
+    }
+
+    private function correctLocation(Asset $asset, ?DeploymentItem $staged, int $locationId): void
+    {
+        if ($asset->assigned_to) {
+            throw new InvalidArgumentException(trans('admin/deployments/general.storage_move_assigned'));
+        }
+
+        if ($staged) {
+            $this->storage->moveStaged([$staged], $locationId);
+        } else {
+            $this->storage->moveAsset($asset, $locationId);
+        }
+    }
+
+    private function correctStatus(Asset $asset, int $statusId, User $user): void
+    {
+        if ($user->cannot('update', $asset)) {
+            throw new InvalidArgumentException(trans('admin/deployments/general.recon_edit_denied'));
+        }
+
+        $asset->status_id = $statusId;
+        if (! $asset->save()) {
+            throw new InvalidArgumentException((string) $asset->getErrors()->first());
+        }
+    }
+
+    /** Done is both halves confirmed and still matching the record. */
+    private function settle(InventoryCheck $check, Asset $asset, User $user): void
+    {
+        $current = [
+            'location' => $this->currentLocationId($asset, $this->stagedByAsset([$asset->id])->get($asset->id)),
+            'status' => (int) $asset->status_id,
+        ];
+
+        foreach ($current as $field => $value) {
+            if ($check->{$field.'_confirmed_at'} && (int) $check->{$field.'_id'} !== (int) $value) {
+                $check->fill([$field.'_id' => null, $field.'_confirmed_at' => null, $field.'_confirmed_by' => null]);
+            }
+        }
+
+        if ($check->location_confirmed_at && $check->status_confirmed_at) {
+            $check->fill(['completed_at' => now(), 'completed_by' => $user->id]);
+        }
+    }
+
+    /**
+     * Take the display sync's current list of monitors to check. Reported
+     * again means the record still disagrees, so a closed one reopens.
+     *
+     * @param  array<int, array<string, mixed>>  $rows
+     */
+    public function reportDisplays(array $rows): void
+    {
+        foreach ($rows as $row) {
+            InventoryCheck::updateOrCreate(['serial' => $this->serialKey($row['serial'])], [
+                'kind' => InventoryCheck::DISPLAY,
+                'details' => [
+                    'name' => $row['name'] ?? null,
+                    'host_name' => $row['host_name'] ?? null,
+                    'host_serial' => $row['host_serial'] ?? null,
+                    'reason' => $row['reason'] ?? null,
+                    'held_asset_ids' => array_map('intval', array_values($row['held_asset_ids'] ?? [])),
+                ],
+                'last_reported_at' => now(),
+                'asset_id' => null,
+                'completed_at' => null,
+                'completed_by' => null,
+            ]);
+        }
+
+        $this->settleDisplays();
+    }
+
+    /** Complete display checks whose reported serial is now on an asset. */
+    public function settleDisplays(?string $serial = null): void
+    {
+        $checks = InventoryCheck::query()
+            ->where('kind', InventoryCheck::DISPLAY)
+            ->pending()
+            ->when($serial !== null, fn ($q) => $q->where('serial', $this->serialKey($serial)))
+            ->get();
+
+        if ($checks->isEmpty()) {
+            return;
+        }
+
+        $assets = Asset::query()
+            ->whereIn('serial', $checks->pluck('serial'))
+            ->get(['id', 'serial'])
+            ->keyBy(fn (Asset $asset) => $this->serialKey($asset->serial));
+
+        foreach ($checks as $check) {
+            if ($asset = $assets->get($check->serial)) {
+                $check->update([
+                    'asset_id' => $asset->id,
+                    'completed_at' => now(),
+                    'completed_by' => auth()->id(),
+                ]);
+            }
+        }
+    }
+
+    /** The listed asset is this monitor, so it takes the serial the monitor reports. */
+    public function sameDisplay(InventoryCheck $check, int $assetId, User $user): void
+    {
+        $this->assertOpenDisplay($check);
+        if (! in_array($assetId, $check->details['held_asset_ids'] ?? [], true)) {
+            throw new InvalidArgumentException(trans('admin/deployments/general.recon_not_listed'));
+        }
+
+        $asset = Asset::findOrFail($assetId);
+        if ($user->cannot('update', $asset)) {
+            throw new InvalidArgumentException(trans('admin/deployments/general.recon_edit_denied'));
+        }
+
+        // The asset observer completes the check once the serial is saved.
+        $asset->serial = $check->serial;
+        if (! $asset->save()) {
+            throw new InvalidArgumentException((string) $asset->getErrors()->first());
+        }
+    }
+
+    /** Close a display check no serial change can settle, saying what was found. */
+    public function closeDisplay(InventoryCheck $check, string $notes, User $user): void
+    {
+        $this->assertOpenDisplay($check);
+        $check->update(['notes' => $notes, 'completed_at' => now(), 'completed_by' => $user->id]);
+    }
+
+    private function assertOpenDisplay(InventoryCheck $check): void
+    {
+        if ($check->kind !== InventoryCheck::DISPLAY || $check->isDone()) {
+            throw new InvalidArgumentException(trans('admin/deployments/general.recon_not_open'));
+        }
+    }
+
+    private function serialKey(string $serial): string
+    {
+        return mb_strtoupper(trim($serial));
+    }
+}

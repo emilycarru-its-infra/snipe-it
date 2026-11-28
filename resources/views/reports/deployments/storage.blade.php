@@ -204,6 +204,8 @@
     </div>
 </div>
 
+@include('reports.deployments._reconciliation')
+
 @can('deployments.edit')
 <form id="st-move-form" method="POST" action="{{ route('deployments.storage.move') }}" style="display:none;">
     @csrf

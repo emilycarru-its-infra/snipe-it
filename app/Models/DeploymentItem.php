@@ -82,6 +82,7 @@ class DeploymentItem extends SnipeModel
         return $this->belongsTo(DeploymentWave::class, 'wave_id');
     }
 
+    /** @return \Illuminate\Database\Eloquent\Relations\BelongsTo<Asset, $this> */
     public function asset()
     {
         return $this->belongsTo(Asset::class, 'asset_id');
