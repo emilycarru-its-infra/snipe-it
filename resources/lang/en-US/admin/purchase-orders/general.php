@@ -708,6 +708,7 @@ return [
     'okp_reason_no_purchase_order' => 'Payment held: accounts payable needs a purchase order number, and neither this invoice nor its order has one.',
     'okp_reason_purchase_leased_asset' => 'Payment held: device :tag has a lessor or is on a lease contract, so it cannot be paid for as a purchase.',
     'okp_reason_other_flow' => 'Payment held: this invoice, or another with the same vendor and number, was already handled for the other payer (lessor or accounts payable). Reconcile it by hand; changing the order cannot release it.',
+    'okp_reason_payer_unclear' => 'Payment held: this invoice, or another with the same vendor and number, was already handled, and its order does not clearly show who pays it. Check its account and lease schedule, and reconcile it by hand.',
     'okp_reason_purchase_ineligible' => 'Payment held: this invoice is no longer eligible for a purchase OK to pay.',
     'okp_reason_no_lines' => 'No line items were recorded for this invoice.',
     'okp_reason_variance' => 'The lines add up to :lines but the invoice subtotal is :subtotal.',

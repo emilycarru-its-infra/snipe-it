@@ -222,7 +222,7 @@ class OkayToPay
         }
 
         $flow = OkayToPayFlow::for($invoice);
-        if (OkayToPayFlow::handledForOtherPayer($invoice)) {
+        if ($flow->conflictsWith($invoice)) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_other_flow');
         }
         $reasons = array_merge($reasons, $flow->forPurchases()
@@ -331,14 +331,19 @@ class OkayToPay
     /**
      * Purchase only: there must be someone to tell, and a purchase order
      * record, since accounts payable works by its number and the vendor's
-     * order number is no substitute. An invoice number already claimed on
-     * another row is never claimed again.
+     * order number is no substitute. Sending approves the invoice, so it
+     * meets the same conflict check as an approval by hand. An invoice number
+     * already claimed on another row is never claimed again.
      *
      * @return array<int, string>
      */
     private function purchaseMismatches(OrderInvoice $invoice): array
     {
         $reasons = [];
+
+        if ($conflict = OkayToPayFlow::approvalConflict($invoice)) {
+            $reasons[] = $conflict;
+        }
 
         if (OkayToPayFlow::purchase()->recipients() === []) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_no_recipient');

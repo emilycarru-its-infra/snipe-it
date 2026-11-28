@@ -17,12 +17,14 @@ use App\Models\OrderInvoice;
 use App\Models\PurchaseOrder;
 use App\Models\Statuslabel;
 use App\Models\Supplier;
+use App\Models\SupplierAccount;
 use App\Models\User;
 use App\Services\InvoiceApproval;
 use App\Services\Leasing\LessorGuard;
 use App\Services\Leasing\OkayToPay;
 use App\Services\Leasing\OkayToPayAcceptance;
 use App\Services\Leasing\OkayToPayFlow;
+use App\Services\SupplierAccounts;
 use Illuminate\Mail\MailManager;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
@@ -739,7 +741,7 @@ class OkayToPayPurchaseTest extends TestCase
             app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
             $this->fail('An invoice the other flow has handled must not be approved');
         } catch (ValidationException $e) {
-            $this->assertStringContainsString('already handled for the other payer', implode(' ', $e->errors()['approval_status']));
+            $this->assertStringContainsString('was already handled', implode(' ', $e->errors()['approval_status']));
         }
 
         $invoice->refresh();
@@ -829,6 +831,179 @@ class OkayToPayPurchaseTest extends TestCase
             $this->assertSame('approved', $invoice->refresh()->approval_status);
         }
         $this->assertSame(0, OkayToPayFlowRecord::count());
+    }
+
+    private function retire(string ...$keys): void
+    {
+        SupplierAccount::query()->when($keys, fn ($query) => $query->whereIn('key', $keys))->update(['active' => false]);
+        SupplierAccounts::flush();
+    }
+
+    private function blur(Order $order, string $change): void
+    {
+        match ($change) {
+            'funding cleared' => $order->update(['funding_account' => null]),
+            'funding unrecognised' => $order->update(['funding_account' => 'made_up']),
+            'funding by alias' => $order->update(['funding_account' => 'purchase']),
+            'schedule added' => $order->update(['lease_schedule' => '700100-009']),
+            'account retired' => $this->retire('purchase_admin'),
+            'every account retired' => $this->retire(),
+            'paid by a lessor' => SupplierAccount::where('key', 'purchase_admin')->update(['payee' => 'csi']),
+            'off the purchase list' => config(['leasing.purchase_okp_funding_accounts' => []]),
+            'on the lease list' => config(['leasing.okp_funding_accounts' => ['lease_admin', 'purchase_admin']]),
+        };
+        SupplierAccounts::flush();
+    }
+
+    /** @return array<string, array{string}> */
+    public static function unclearOrders(): array
+    {
+        return [
+            'funding cleared' => ['funding cleared'],
+            'funding unrecognised' => ['funding unrecognised'],
+            'funding by alias' => ['funding by alias'],
+            'schedule added' => ['schedule added'],
+            'account retired' => ['account retired'],
+            'every account retired' => ['every account retired'],
+            'paid by a lessor' => ['paid by a lessor'],
+        ];
+    }
+
+    /** @return array<string, array{string}> */
+    public static function listEdits(): array
+    {
+        return [
+            'off the purchase list' => ['off the purchase list'],
+            'on the lease list' => ['on the lease list'],
+        ];
+    }
+
+    #[DataProvider('unclearOrders')]
+    #[DataProvider('listEdits')]
+    public function test_a_purchase_repeating_a_lease_number_stays_refused_however_its_order_changes(string $change): void
+    {
+        $invoice = $this->repeatedNumber(self::AS_LEASE, self::AS_PURCHASE);
+        $this->blur($invoice->order, $change);
+
+        $this->assertApprovalRefused($invoice->fresh());
+    }
+
+    #[DataProvider('unclearOrders')]
+    public function test_a_number_the_purchase_flow_handled_is_refused_once_its_order_is_unclear(string $change): void
+    {
+        $invoice = $this->repeatedNumber(self::AS_PURCHASE, self::AS_PURCHASE);
+        $this->blur($invoice->order, $change);
+
+        $this->assertApprovalRefused($invoice->fresh());
+    }
+
+    /** The lists choose what gets an OK to pay. They say nothing about who pays. */
+    #[DataProvider('listEdits')]
+    public function test_editing_a_list_does_not_change_who_pays(string $change): void
+    {
+        $order = $this->order();
+        $this->blur($order, $change);
+        $this->assertSame(OkayToPayFlow::PURCHASE, OkayToPayFlow::payerOf($order));
+
+        $this->blur($order, 'schedule added');
+        $this->assertNull(OkayToPayFlow::payerOf($order));
+    }
+
+    public function test_a_lease_needs_a_lease_account_and_a_schedule_with_a_known_lessor(): void
+    {
+        $order = $this->order(self::AS_LEASE);
+        $this->assertSame(OkayToPayFlow::LEASE, OkayToPayFlow::payerOf($order));
+
+        foreach ([
+            ['lease_schedule' => null],
+            ['lease_schedule' => '999999-001'],
+            ['funding_account' => 'lease'],
+            ['funding_account' => 'LEASE_ADMIN'],
+            ['funding_account' => null],
+        ] as $facts) {
+            $this->assertNull(OkayToPayFlow::payerOf((clone $order)->forceFill($facts)), json_encode($facts));
+        }
+        $this->assertNull(OkayToPayFlow::payerOf(null));
+
+        SupplierAccount::where('key', 'lease_admin')->update(['payee' => 'ecu']);
+        $this->assertNull(OkayToPayFlow::payerOf($order));
+    }
+
+    public function test_records_from_both_flows_always_refuse(): void
+    {
+        foreach ([[self::AS_PURCHASE, OkayToPayFlow::LEASE], [self::AS_LEASE, OkayToPayFlow::PURCHASE]] as $i => [$funding, $other]) {
+            $invoice = $this->ingest($this->order($funding + ['order_number' => 'ORD-BOTH-'.$i]), 'INV-BOTH-'.$i);
+            OkayToPayFlowRecord::create(['invoice_id' => $invoice->id, 'invoice_key' => '', 'flow' => $other, 'created_at' => now()]);
+
+            $invoice->forceFill(['okp_status' => null])->save();
+            $this->assertApprovalRefused($invoice->fresh());
+        }
+    }
+
+    public function test_a_clear_lease_with_its_own_record_is_approved_as_before(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $this->assertSame([OkayToPayFlow::LEASE], OkayToPayFlowRecord::pluck('flow')->all());
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $this->assertSame('approved', $invoice->refresh()->approval_status);
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    public function test_an_unclear_lease_needs_reconciling_to_approve_but_its_own_sending_is_unchanged(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $this->retire('lease_admin');
+
+        $this->assertApprovalRefused($invoice);
+        $this->assertSame(1, $this->dispatchDue());
+        Mail::assertSent(OkayToPayMail::class, fn (OkayToPayMail $mail) => $mail->hasTo('lessor@lessor.test'));
+    }
+
+    public function test_a_queued_purchase_is_not_sent_once_its_payer_is_unclear(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        // With no account active, SupplierAccounts answers from its seed list.
+        $this->retire();
+        $this->assertTrue(OkayToPayFlow::isPurchase($invoice->order));
+
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        $this->assertStringContainsString('was already handled', implode(' ', $invoice->okp_reasons));
+        Mail::assertNothingSent();
+    }
+
+    #[DataProvider('unclearOrders')]
+    public function test_an_unclear_order_with_no_flow_record_is_approved_as_before(string $change): void
+    {
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $invoice = $this->ingest($this->order());
+        $this->blur($invoice->order, $change);
+        $this->assertSame(0, OkayToPayFlowRecord::count());
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $this->assertSame('approved', $invoice->refresh()->approval_status);
+    }
+
+    public function test_an_approval_already_given_can_be_resaved_when_its_order_is_unclear(): void
+    {
+        $invoice = $this->repeatedNumber(self::AS_LEASE, self::AS_PURCHASE);
+        $actor = User::factory()->superuser()->create();
+        $invoice->forceFill(['approval_status' => 'approved', 'approved_at' => '2026-09-15 10:00:00', 'approved_by' => $actor->id])->save();
+        $this->blur($invoice->order, 'funding cleared');
+        $this->actingAs($actor);
+        $approval = app(InvoiceApproval::class);
+
+        $approval->apply($invoice, $actor, ['approval_status' => 'approved', 'notes' => 'Filed']);
+        $this->assertSame('Filed', $invoice->refresh()->notes);
+        $this->assertSame('2026-09-15 10:00:00', $invoice->approved_at->toDateTimeString());
+        $this->assertSame('disputed', $approval->apply($invoice, $actor, ['approval_status' => 'disputed'])->approval_status);
+        $this->assertSame('pending', $approval->apply($invoice, $actor, ['approval_status' => 'pending'])->approval_status);
+        $this->assertApprovalRefused($invoice->refresh());
     }
 
     public function test_an_account_off_the_purchase_list_is_not_a_purchase(): void
