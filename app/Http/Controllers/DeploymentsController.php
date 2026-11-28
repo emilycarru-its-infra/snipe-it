@@ -8,6 +8,7 @@ use App\Models\DeploymentItem;
 use App\Models\DeploymentStage;
 use App\Models\DeploymentType;
 use App\Models\DeploymentWave;
+use App\Models\InventoryCheck;
 use App\Models\LeaseDecision;
 use App\Models\Location;
 use App\Models\Order;
@@ -20,8 +21,10 @@ use App\Services\AssetChangeNotifier;
 use App\Services\Deployments\DecommissionLane;
 use App\Services\Deployments\DeploymentTimeline;
 use App\Services\Deployments\HistoricalFlow;
+use App\Services\Deployments\InventoryReconciliation;
 use App\Services\Deployments\RefreshForecast;
 use App\Services\Deployments\StageAutomation;
+use App\Services\Deployments\StorageInventory;
 use App\Services\Deployments\WaveAnnouncementTemplates;
 use App\Services\Deployments\WaveAnnouncer;
 use App\Services\Deployments\WaveMembership;
@@ -379,8 +382,10 @@ class DeploymentsController extends Controller
             'location_id' => 'required|integer|exists:locations,id',
         ]);
 
-        $moved = DeploymentItem::whereIn('id', $request->input('item_ids'))
-            ->update(['storage_location_id' => (int) $request->input('location_id')]);
+        $moved = app(StorageInventory::class)->moveStaged(
+            DeploymentItem::with('wave')->whereIn('id', $request->input('item_ids'))->get(),
+            (int) $request->input('location_id'),
+        );
 
         if ($request->expectsJson()) {
             return response()->json(['ok' => true, 'moved' => $moved]);
@@ -433,11 +438,7 @@ class DeploymentsController extends Controller
                 ->with('error', trans('admin/deployments/general.storage_move_assigned'));
         }
 
-        Asset::whereKey($asset->id)->update([
-            'rtd_location_id' => (int) $request->input('location_id'),
-            'location_id' => (int) $request->input('location_id'),
-        ]);
-        AssetChangeNotifier::announceMany([$asset->id], 'storage move', ['rtd_location_id', 'location_id']);
+        app(StorageInventory::class)->moveAsset($asset, (int) $request->input('location_id'));
 
         if ($request->expectsJson()) {
             return response()->json(['ok' => true]);
@@ -559,10 +560,8 @@ class DeploymentsController extends Controller
     {
         $this->authorize('deployments.view');
 
-        $stagedItems = DeploymentItem::query()
-            ->with(['stage', 'wave', 'asset.model', 'model.refreshCatalogItem', 'orderItem.order'])
-            ->inStorage()
-            ->get();
+        $inventory = app(StorageInventory::class);
+        $stagedItems = $inventory->stagedItems();
 
         // Grouped by where the device is actually staged: its own location, or
         // failing that its wave's. Configuring the wave is the normal act, so
@@ -587,29 +586,9 @@ class DeploymentsController extends Controller
             null,
         );
 
-        // The shelf itself: deployable-status devices checked out to
-        // nobody and nothing — physically in a room, spoken for by no one.
-        // Grouped by home location; holding rooms flagged from this page
-        // stand as tables even when empty.
-        $transiting = DeploymentItem::query()
-            ->whereNull('deployed_at')
-            ->whereNotNull('asset_id')
-            ->pluck('asset_id')
-            ->merge(DeploymentItem::query()
-                ->whereNull('deployed_at')
-                ->whereNotNull('replaces_asset_id')
-                ->pluck('replaces_asset_id'))
-            ->unique()
-            ->all();
-        $inStorageAssets = Asset::query()
-            ->whereNull('assigned_to')
-            ->whereHas('status', fn ($q) => $q->where('deployable', 1))
-            // A device a wave is still moving is not shelf stock — it is
-            // either staged above or not physically here at all.
-            ->when($transiting !== [], fn ($q) => $q->whereNotIn('id', $transiting))
-            ->with(['model', 'location', 'defaultLoc'])
-            ->orderBy('asset_tag')
-            ->get();
+        // The shelf itself, grouped by home location; holding rooms flagged
+        // from this page stand as tables even when empty.
+        $inStorageAssets = $inventory->shelfAssets();
         $assetsByLocation = $inStorageAssets->groupBy(fn ($a) => $a->rtd_location_id ?: 0);
 
         // One set of rooms: flagged storage rooms, rooms holding shelf
@@ -639,7 +618,26 @@ class DeploymentsController extends Controller
                 ->ordered()
                 ->get(),
             'allLocations' => Location::orderBy('name')->get(['id', 'name']),
-        ]);
+        ] + $this->reconciliationData($request));
+    }
+
+    /** The reconciliation table under the rooms, narrowed by its own filters. */
+    private function reconciliationData(Request $request): array
+    {
+        $reconciliation = app(InventoryReconciliation::class);
+        $rounds = $reconciliation->rounds();
+        $round = $rounds->contains($request->query('check_round')) ? $request->query('check_round') : $rounds->first();
+        $state = in_array($request->query('check_state'), ['done', 'all'], true) ? $request->query('check_state') : 'pending';
+        $kind = in_array($request->query('check_kind'), InventoryCheck::KINDS, true) ? $request->query('check_kind') : 'all';
+
+        return [
+            'checks' => $reconciliation->listing($state, $kind, $round),
+            'checkRounds' => $rounds,
+            'checkRound' => $round,
+            'checkState' => $state,
+            'checkKind' => $kind,
+            'allStatuses' => Statuslabel::orderBy('name')->get(['id', 'name']),
+        ];
     }
 
     /**

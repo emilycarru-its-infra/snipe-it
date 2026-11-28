@@ -5,6 +5,8 @@ namespace App\Services;
 use App\Models\Asset;
 use App\Models\OrderItem;
 use App\Models\StoreOrder;
+use App\Services\Settings\Preferences;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -41,22 +43,57 @@ class ArrivalAllocator
     ];
 
     /**
-     * Arrivals with nobody: serial in hand, pending status, unassigned,
-     * and not carrying a store reference (those are already someone's).
+     * Arrivals with nobody: serial in hand, unassigned, not carrying a
+     * store reference (those are already someone's), and actually here.
      *
      * @return Collection<int, Asset>
      */
     public function unallocatedArrivals(): Collection
     {
-        return Asset::whereNotNull('serial')
+        return $this->arrivalsQuery()
+            ->with('model', 'status')
+            ->orderByDesc('created_at')
+            ->get();
+    }
+
+    /** Whether the queue offers this asset; nothing else is allocated by hand. */
+    public function isUnallocatedArrival(Asset $asset): bool
+    {
+        return $this->arrivalsQuery()->whereKey($asset->id)->exists();
+    }
+
+    /**
+     * A pending status alone does not mean a device arrived: damaged,
+     * missing and outgoing devices are pending too, and so is one still on
+     * order. The status has to be one of the intake stages, or the ordered
+     * one with an order line that has been received.
+     *
+     * @return Builder<Asset>
+     */
+    private function arrivalsQuery(): Builder
+    {
+        $onHand = array_merge(
+            Preferences::statusIds('status.store_journey.arrived'),
+            Preferences::statusIds('status.store_journey.inventoried'),
+            Preferences::statusIds('status.store_journey.provisioned'),
+        );
+        $received = OrderItem::query()
+            ->select('item_id')
+            ->where('item_type', Asset::class)
+            ->whereNotNull('item_id')
+            ->whereNotNull('received_at');
+
+        return Asset::query()
+            ->whereNotNull('serial')
             ->where('serial', '!=', '')
             ->whereNull('assigned_to')
             ->where(fn ($q) => $q->whereNull('order_number')
                 ->orWhere(fn ($q) => StoreOrder::whereReference($q, 'order_number', false)))
             ->whereHas('status', fn ($q) => $q->where('pending', 1))
-            ->with('model', 'status')
-            ->orderByDesc('created_at')
-            ->get();
+            ->where(fn ($q) => $q->whereIn('status_id', $onHand)
+                ->orWhere(fn ($q) => $q
+                    ->whereIn('status_id', Preferences::statusIds('status.store_journey.ordered'))
+                    ->whereIn('id', $received)));
     }
 
     /**

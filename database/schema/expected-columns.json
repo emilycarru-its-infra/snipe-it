@@ -825,6 +825,26 @@
         "name",
         "updated_at"
     ],
+    "inventory_checks": [
+        "asset_id",
+        "completed_at",
+        "completed_by",
+        "created_at",
+        "details",
+        "id",
+        "kind",
+        "last_reported_at",
+        "location_confirmed_at",
+        "location_confirmed_by",
+        "location_id",
+        "notes",
+        "round",
+        "serial",
+        "status_confirmed_at",
+        "status_confirmed_by",
+        "status_id",
+        "updated_at"
+    ],
     "kits": [
         "created_at",
         "created_by",

@@ -276,6 +276,15 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         Route::get('decommission', [Api\DeploymentsController::class, 'decommission'])
             ->name('api.deployments.decommission');
 
+        Route::get('checks', [Api\InventoryChecksController::class, 'index'])
+            ->name('api.deployments.checks.index');
+        Route::post('checks/start', [Api\InventoryChecksController::class, 'start'])
+            ->name('api.deployments.checks.start');
+        Route::post('checks/displays', [Api\InventoryChecksController::class, 'displays'])
+            ->name('api.deployments.checks.displays');
+        Route::post('checks/{check}/confirm', [Api\InventoryChecksController::class, 'confirm'])
+            ->name('api.deployments.checks.confirm');
+
     });
 
     /**

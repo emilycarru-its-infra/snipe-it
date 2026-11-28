@@ -11,6 +11,7 @@ use App\Models\StoreOrder;
 use App\Models\User;
 use App\Services\ArrivalAllocator;
 use App\Services\AssetChangeNotifier;
+use App\Services\Deployments\InventoryReconciliation;
 use App\Services\Leasing\OkayToPayInventoryReceipt;
 use App\Services\Settings\Preferences;
 use App\Services\StoreOrderNotifier;
@@ -127,6 +128,7 @@ class AssetObserver
 
         $this->markOrderItemsReceived($asset);
         $this->autoAllocateArrival($asset);
+        $this->settleDisplayCheck($asset);
         $this->announceChange($asset, 'created');
     }
 
@@ -198,7 +200,25 @@ class AssetObserver
             }
         }
 
+        if ($asset->wasChanged('serial')) {
+            $this->settleDisplayCheck($asset);
+        }
+
         $this->announceChange($asset, 'updated', array_keys($asset->getChanges()));
+    }
+
+    /** A monitor waiting on a physical check is settled once its serial is on an asset. */
+    private function settleDisplayCheck(Asset $asset): void
+    {
+        if (blank($asset->serial)) {
+            return;
+        }
+
+        try {
+            app(InventoryReconciliation::class)->settleDisplays($asset->serial);
+        } catch (\Throwable $e) {
+            Log::warning('Display check could not be settled', ['asset_id' => $asset->id, 'exception' => $e]);
+        }
     }
 
     public function deleted(Asset $asset)

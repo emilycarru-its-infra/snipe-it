@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Asset;
 use App\Models\Order;
+use App\Models\OrderInvoice;
 use App\Models\OrderItem;
 use App\Models\Requisition;
 use App\Models\StoreOrder;
@@ -39,6 +40,14 @@ class OrdersBoard
 
         $orders = Order::actual()
             ->whereIn('status', ['ordered', 'shipped', 'partially_received'])
+            // A buyout, termination or credit has no line to ship. It stays
+            // in the financial views; an order with no lines yet stays here.
+            ->whereNot(fn ($q) => $q
+                ->whereDoesntHave('items')
+                ->whereHas('invoices')
+                ->whereDoesntHave('invoices', fn ($i) => $i->where(fn ($w) => $w
+                    ->whereNotIn('invoice_type', OrderInvoice::ADJUSTMENT_TYPES)
+                    ->orWhereNull('invoice_type'))))
             ->with(['supplier', 'purchaseOrder', 'items.item' => fn ($q) => $q->withTrashed()])
             ->orderByRaw('COALESCE(vendor_sent_at, order_date, created_at)')
             ->get();

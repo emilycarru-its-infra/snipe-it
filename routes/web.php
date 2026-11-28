@@ -31,6 +31,7 @@ use App\Http\Controllers\FleetHealthReportsController;
 use App\Http\Controllers\FormsController;
 use App\Http\Controllers\GroupsController;
 use App\Http\Controllers\HealthController;
+use App\Http\Controllers\InventoryChecksController;
 use App\Http\Controllers\LabelsController;
 use App\Http\Controllers\LeaseDecisionsController;
 use App\Http\Controllers\LeaseDocumentsController;
@@ -479,6 +480,18 @@ Route::group(['middleware' => 'auth'], function () {
         ->middleware('can:view,App\Models\Order')
         ->breadcrumbs(fn (Trail $trail) => ($deploymentCrumb)($trail)
             ->push(trans('admin/deployments/general.storage_title'), route('deployments.storage')));
+
+    // Physical inventory reconciliation, worked from the storage page.
+    Route::post('deployments/storage/checks/start', [InventoryChecksController::class, 'start'])
+        ->name('deployments.checks.start');
+    Route::post('deployments/storage/checks/{check}/confirm', [InventoryChecksController::class, 'confirm'])
+        ->name('deployments.checks.confirm');
+    Route::post('deployments/storage/checks/{check}/reopen', [InventoryChecksController::class, 'reopen'])
+        ->name('deployments.checks.reopen');
+    Route::post('deployments/storage/checks/{check}/same', [InventoryChecksController::class, 'sameDisplay'])
+        ->name('deployments.checks.same');
+    Route::post('deployments/storage/checks/{check}/close', [InventoryChecksController::class, 'closeDisplay'])
+        ->name('deployments.checks.close');
 
     // Which rooms are storage and how much they hold, plus where each wave
     // stages — configuration, so it is edited from the page it governs.
