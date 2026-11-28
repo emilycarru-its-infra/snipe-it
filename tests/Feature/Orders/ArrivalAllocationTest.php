@@ -228,4 +228,38 @@ class ArrivalAllocationTest extends TestCase
         $this->assertNull($waiting->fresh()->serial);
         $this->assertNotNull(Asset::find($damaged->id));
     }
+
+    public function test_the_api_lists_pairs_and_allocates_arrivals()
+    {
+        Mail::fake();
+        $model = AssetModel::factory()->create();
+        $storeOrder = StoreOrder::create(['user_id' => User::factory()->create()->id, 'status' => 'ordered']);
+        $waiting = $this->waitingAsset($model, $storeOrder->id);
+        $arrival = $this->arrivalAsset($model, 'arrival-serial-api');
+        $damaged = $this->arrivalAsset($model, 'arrival-serial-damaged');
+        $damaged->update(['status_id' => $this->pendingLabel('Damaged')->id]);
+
+        $this->actingAsForApi(User::factory()->superuser()->create());
+        $this->getJson(route('api.orders.unmatched'))
+            ->assertOk()
+            ->assertJsonPath('payload.total', 1)
+            ->assertJsonPath('payload.arrivals.0.id', $arrival->id)
+            ->assertJsonPath('payload.arrivals.0.candidate_ids', [$waiting->id]);
+        $this->getJson(route('api.orders.board'))->assertOk()->assertJsonPath('payload.allocate_count', 1);
+
+        $this->postJson(route('api.orders.allocate'), ['arrival_id' => $damaged->id, 'waiting_id' => $waiting->id])
+            ->assertJsonPath('status', 'error');
+        $this->postJson(route('api.orders.allocate'), ['arrival_id' => $arrival->id, 'waiting_id' => $waiting->id])
+            ->assertJsonPath('status', 'success')->assertJsonPath('payload.id', $waiting->id);
+        $this->assertSame('arrival-serial-api', $waiting->fresh()->serial);
+        $this->getJson(route('api.orders.unmatched'))->assertJsonPath('payload.total', 0);
+    }
+
+    public function test_the_order_api_pages_need_permission()
+    {
+        $this->actingAsForApi(User::factory()->create());
+        $this->getJson(route('api.orders.board'))->assertForbidden();
+        $this->getJson(route('api.orders.unmatched'))->assertForbidden();
+        $this->postJson(route('api.orders.allocate'), [])->assertForbidden();
+    }
 }

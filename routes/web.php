@@ -482,6 +482,12 @@ Route::group(['middleware' => 'auth'], function () {
             ->push(trans('admin/deployments/general.storage_title'), route('deployments.storage')));
 
     // Physical inventory reconciliation, worked from the storage page.
+    Route::get('deployments/storage/reconciliation', [DeploymentsController::class, 'reconciliation'])
+        ->name('deployments.storage.reconciliation')
+        ->middleware('can:deployments.view')
+        ->breadcrumbs(fn (Trail $trail) => ($deploymentCrumb)($trail)
+            ->push(trans('admin/deployments/general.storage_title'), route('deployments.storage'))
+            ->push(trans('admin/deployments/general.recon_title'), route('deployments.storage.reconciliation')));
     Route::post('deployments/storage/checks/start', [InventoryChecksController::class, 'start'])
         ->name('deployments.checks.start');
     Route::post('deployments/storage/checks/{check}/confirm', [InventoryChecksController::class, 'confirm'])

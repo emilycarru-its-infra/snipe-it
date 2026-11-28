@@ -50,7 +50,7 @@
                 </tr>
             </thead>
             <tbody>
-            @foreach ($unassigned['items'] as $item)
+            @foreach ($unassignedItems as $item)
                 <tr data-item-id="{{ $item->id }}">
                     <td class="st-handle" title="{{ trans('admin/deployments/general.storage_drag_hint') }}"><i class="fas fa-grip-vertical" aria-hidden="true"></i></td>
                     <td><input type="checkbox" class="st-inbox-check" value="{{ $item->id }}"></td>

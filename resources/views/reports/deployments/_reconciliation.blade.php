@@ -1,18 +1,21 @@
 {{-- Physical inventory reconciliation: the devices to go and look at. Needs
-     $checks, $checkRounds, $checkRound, $checkState, $checkKind,
+     $checks, $checkRounds, $checkRound, $checkState, $checkKind, $checkPage,
      $allLocations and $allStatuses. --}}
 @php
-    $checkUrl = fn (array $with) => route('deployments.storage', array_filter(array_merge([
+    $checkAnchor = $checkPage === 'deployments.storage' ? '#reconciliation' : '';
+    $checkUrl = fn (array $with) => route($checkPage, array_filter(array_merge([
         'check_state' => $checkState,
         'check_kind' => $checkKind,
         'check_round' => $checkRound,
-    ], $with))).'#reconciliation';
+    ], $with))).$checkAnchor;
     $stateCounts = ['pending' => $checks['pending'], 'done' => $checks['done'], 'all' => $checks['pending'] + $checks['done']];
 @endphp
 <style>
     .rc-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-    .rc-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
-    #reconciliation td { vertical-align: top; }
+    .rc-line { display: flex; align-items: center; gap: 6px; }
+    .rc-line .rc-held { width: auto; max-width: 280px; height: 26px; padding: 2px 6px; }
+    #reconciliation th, #reconciliation td { vertical-align: middle; white-space: nowrap; }
+    #reconciliation .rc-clip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 </style>
 
 <div class="box box-default" id="reconciliation" data-state="{{ $checkState }}">
@@ -31,7 +34,7 @@
             @endforeach
         </div>
         @if ($checkRounds->count() > 1)
-            <form method="GET" action="{{ route('deployments.storage') }}#reconciliation" class="form-inline">
+            <form method="GET" action="{{ route($checkPage).$checkAnchor }}" class="form-inline">
                 <input type="hidden" name="check_state" value="{{ $checkState }}">
                 <input type="hidden" name="check_kind" value="{{ $checkKind }}">
                 <select name="check_round" class="form-control input-sm" onchange="this.form.submit()" aria-label="{{ trans('admin/deployments/general.recon_round') }}">
@@ -42,6 +45,9 @@
             </form>
         @elseif ($checkRound)
             <span class="text-muted">{{ $checkRound }}</span>
+        @endif
+        @if ($checkPage === 'deployments.storage')
+            <a class="btn btn-sm btn-default" href="{{ route('deployments.storage.reconciliation') }}">{{ trans('admin/deployments/general.recon_open') }}</a>
         @endif
         @can('deployments.edit')
             <form method="POST" action="{{ route('deployments.checks.start') }}" class="form-inline" style="margin-left:auto;">
@@ -60,11 +66,14 @@
             <p class="text-muted" style="margin:0;">{{ trans('admin/deployments/general.'.($checkRound || $stateCounts['all'] ? 'recon_empty' : 'recon_no_round')) }}</p>
         @else
             <div class="table-responsive">
-                <table class="table table-striped" style="margin-bottom:0;">
+                <table class="table table-striped table-condensed" style="margin-bottom:0;">
                     <thead>
                         <tr>
                             <th>{{ trans('admin/deployments/general.recon_type') }}</th>
-                            <th>{{ trans('admin/deployments/general.recon_device') }}</th>
+                            <th>{{ trans('general.asset_tag') }}</th>
+                            <th>{{ trans('general.name') }}</th>
+                            <th>{{ trans('admin/deployments/general.model') }}</th>
+                            <th>{{ trans('admin/hardware/form.serial') }}</th>
                             <th>{{ trans('general.location') }}</th>
                             <th>{{ trans('general.status') }}</th>
                             <th>{{ trans('admin/deployments/general.recon_result') }}</th>
@@ -188,15 +197,26 @@ document.addEventListener('DOMContentLoaded', function () {
     box.addEventListener('click', function (e) {
         var button = e.target.closest('button');
         if (! button) { return; }
-        if (button.classList.contains('rc-post')) {
-            var question = button.getAttribute('data-confirm');
-            if (question && ! confirm(question)) { return; }
+        var held = button.closest('tr')?.querySelector('.rc-held')?.selectedOptions[0];
+        if (button.classList.contains('rc-same')) {
+            if (! confirm(held.getAttribute('data-confirm'))) { return; }
+            post(button, button.getAttribute('data-url'), { asset_id: parseInt(held.value, 10) });
+        } else if (button.classList.contains('rc-different')) {
+            window.location.href = held.getAttribute('data-checkin');
+        } else if (button.classList.contains('rc-post')) {
             post(button, button.getAttribute('data-url'), JSON.parse(button.getAttribute('data-body')));
         } else if (button.classList.contains('rc-change')) {
             ask(button, button.getAttribute('data-field'));
         } else if (button.classList.contains('rc-close')) {
             ask(button, 'notes');
         }
+    });
+
+    // Only a checked-out monitor can be checked in.
+    box.addEventListener('change', function (e) {
+        if (! e.target.classList.contains('rc-held')) { return; }
+        var different = e.target.closest('tr').querySelector('.rc-different');
+        if (different) { different.disabled = ! e.target.selectedOptions[0].getAttribute('data-checkin'); }
     });
 
     form.addEventListener('submit', function (e) {

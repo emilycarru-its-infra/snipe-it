@@ -5,6 +5,7 @@ namespace App\Services\Deployments;
 use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\DeploymentItem;
+use App\Models\DeploymentWave;
 use App\Models\Location;
 use App\Services\AssetChangeNotifier;
 use Illuminate\Support\Collection;
@@ -56,6 +57,82 @@ class StorageInventory
             ->with(['model', 'location', 'defaultLoc'])
             ->orderBy('asset_tag')
             ->get();
+    }
+
+    /**
+     * The whole storage picture, as the page and the API both show it.
+     *
+     * @return array<string, Collection>
+     */
+    public function overview(): array
+    {
+        // Grouped by where the device is actually staged: its own location, or
+        // failing that its wave's. Configuring the wave is the normal act, so
+        // items inherit from it rather than each needing to be set by hand.
+        // Zero holds the devices no room has claimed.
+        $staged = $this->stagedItems()->toBase()->groupBy(fn (DeploymentItem $item) => $item->storageLocationId() ?: 0);
+        $shelf = $this->shelfAssets()->toBase()->groupBy(fn (Asset $asset) => $asset->rtd_location_id ?: 0);
+        $stagedRooms = $staged->keys()->filter()->all();
+
+        return [
+            'staged' => $staged,
+            'shelf' => $shelf,
+            // One set of rooms: flagged storage rooms, rooms holding shelf
+            // stock, rooms with a declared capacity, and rooms where wave
+            // devices are physically staged.
+            'rooms' => Location::query()
+                ->where(fn ($q) => $q->where('show_in_storage', true)
+                    ->orWhereNotNull('storage_capacity')
+                    ->orWhereIn('id', $shelf->keys()->filter()->merge($stagedRooms)->all()))
+                ->orderBy('name')
+                ->get(),
+            // Every room that either declares a capacity or holds a staged
+            // device, so one staged into an uncapped room can be configured.
+            'configRooms' => Location::query()
+                ->where(fn ($q) => $q->whereNotNull('storage_capacity')->orWhereIn('id', $stagedRooms))
+                ->orderBy('name')
+                ->get(),
+            'configWaves' => DeploymentWave::query()
+                ->where(fn ($q) => $q->whereNull('wave_state')->orWhere('wave_state', '!=', 'done'))
+                ->ordered()
+                ->get(),
+        ];
+    }
+
+    /** Add a location to the storage rooms, or take it off. Its devices stay put. */
+    public function showRoom(int $locationId, bool $show): void
+    {
+        Location::whereKey($locationId)->update(['show_in_storage' => $show]);
+    }
+
+    /**
+     * Save which rooms have a capacity and the room each wave stages in. The
+     * rooms given are the whole list: one left out loses its capacity.
+     *
+     * @param  array<int, array<string, mixed>>  $rooms
+     * @param  array<int|string, int|string|null>  $waves
+     */
+    public function saveConfig(array $rooms, array $waves): void
+    {
+        // Last row wins if somebody picks the same room twice — one capacity
+        // per room is the only thing the column can mean.
+        $capacities = collect($rooms)
+            ->filter(fn ($row) => filled($row['location_id'] ?? null) && filled($row['capacity'] ?? null))
+            ->mapWithKeys(fn ($row) => [(int) $row['location_id'] => (int) $row['capacity']]);
+
+        DB::transaction(function () use ($capacities, $waves) {
+            Location::whereNotNull('storage_capacity')
+                ->whereNotIn('id', $capacities->keys()->all() ?: [0])
+                ->update(['storage_capacity' => null]);
+
+            foreach ($capacities as $locationId => $capacity) {
+                Location::whereKey($locationId)->update(['storage_capacity' => $capacity]);
+            }
+
+            foreach ($waves as $waveId => $locationId) {
+                DeploymentWave::whereKey((int) $waveId)->update(['storage_location_id' => $locationId ?: null]);
+            }
+        });
     }
 
     /** Move a shelf device: its home and its current location both follow. */

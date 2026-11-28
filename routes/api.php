@@ -284,6 +284,23 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             ->name('api.deployments.checks.displays');
         Route::post('checks/{check}/confirm', [Api\InventoryChecksController::class, 'confirm'])
             ->name('api.deployments.checks.confirm');
+        Route::post('checks/{check}/reopen', [Api\InventoryChecksController::class, 'reopen'])
+            ->name('api.deployments.checks.reopen');
+        Route::post('checks/{check}/same', [Api\InventoryChecksController::class, 'sameDisplay'])
+            ->name('api.deployments.checks.same');
+        Route::post('checks/{check}/close', [Api\InventoryChecksController::class, 'closeDisplay'])
+            ->name('api.deployments.checks.close');
+
+        Route::get('storage', [Api\StorageController::class, 'index'])
+            ->name('api.deployments.storage.index');
+        Route::post('storage/move', [Api\StorageController::class, 'move'])
+            ->name('api.deployments.storage.move');
+        Route::post('storage/stage-move', [Api\StorageController::class, 'moveStaged'])
+            ->name('api.deployments.storage.stage-move');
+        Route::put('storage/rooms/{location}', [Api\StorageController::class, 'room'])
+            ->name('api.deployments.storage.room');
+        Route::put('storage/config', [Api\StorageController::class, 'config'])
+            ->name('api.deployments.storage.config');
 
     });
 
@@ -1578,6 +1595,15 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
     // and never ticked off.
     Route::post('orders/{order_id}/shipments/{shipment_id}/receive', [Api\OrdersController::class, 'receiveShipment'])
         ->name('api.orders.shipments.receive');
+
+    // The board and the allocation page. Registered before the resource so
+    // "board" and "unmatched" never bind as an {order_id}.
+    Route::get('orders/board', [Api\OrdersBoardController::class, 'index'])
+        ->name('api.orders.board');
+    Route::get('orders/unmatched', [Api\OrdersBoardController::class, 'unmatched'])
+        ->name('api.orders.unmatched');
+    Route::post('orders/allocate', [Api\OrdersBoardController::class, 'allocate'])
+        ->name('api.orders.allocate');
 
     Route::post('orders/{order_id}/receive', [Api\OrdersController::class, 'receive'])
         ->name('api.orders.receive');
