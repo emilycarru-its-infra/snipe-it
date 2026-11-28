@@ -46,7 +46,7 @@
         @can('deployments.edit')
             <form method="POST" action="{{ route('deployments.checks.start') }}" class="form-inline" style="margin-left:auto;">
                 @csrf
-                <input type="text" name="round" class="form-control input-sm" required maxlength="100"
+                <input type="text" name="round" class="form-control input-sm" required maxlength="100" style="min-width:270px;"
                        placeholder="{{ trans('admin/deployments/general.recon_round_placeholder') }}"
                        aria-label="{{ trans('admin/deployments/general.recon_round') }}">
                 <button type="submit" class="btn btn-sm btn-primary">{{ trans('admin/deployments/general.recon_start') }}</button>
