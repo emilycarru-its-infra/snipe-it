@@ -61,6 +61,27 @@ final class OkayToPayFlow
     }
 
     /**
+     * The payer the order alone points to, whatever has been recorded.
+     * for() answers with the lease rules once the lease flow has handled an
+     * invoice, so its answer can never disagree with a lease record. Checking
+     * for a conflict has to start from here instead.
+     */
+    public static function fromOrder(?Order $order): self
+    {
+        return self::isPurchase($order) ? self::purchase() : self::lease();
+    }
+
+    /**
+     * Whether the order points to one payer and the other flow has already
+     * handled this invoice, or its vendor and number. Holds whatever either
+     * flow's settings are now.
+     */
+    public static function handledForOtherPayer(OrderInvoice $invoice): bool
+    {
+        return self::fromOrder($invoice->order)->conflictsWith($invoice);
+    }
+
+    /**
      * Keep which flow handled this invoice, under its present identity. A
      * flow never claims an invoice the other has already handled.
      */

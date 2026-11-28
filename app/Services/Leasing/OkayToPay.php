@@ -222,7 +222,7 @@ class OkayToPay
         }
 
         $flow = OkayToPayFlow::for($invoice);
-        if ($flow->conflictsWith($invoice)) {
+        if (OkayToPayFlow::handledForOtherPayer($invoice)) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_other_flow');
         }
         $reasons = array_merge($reasons, $flow->forPurchases()

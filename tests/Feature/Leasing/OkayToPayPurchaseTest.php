@@ -696,6 +696,141 @@ class OkayToPayPurchaseTest extends TestCase
         $this->assertSame(0, OkayToPayFlowRecord::count());
     }
 
+    /** @return array<string, array{array<string, ?string>, array<string, ?string>, string}> */
+    public static function repeatedNumbers(): array
+    {
+        $cases = [];
+        foreach (['lease to purchase' => [self::AS_LEASE, self::AS_PURCHASE], 'purchase to lease' => [self::AS_PURCHASE, self::AS_LEASE]] as $name => [$from, $to]) {
+            foreach (['on', 'off', 'before the cutoff', 'settled'] as $state) {
+                $cases["$name, $state"] = [$from, $to, $state];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * A row never handled itself, whose vendor and number the other flow has.
+     *
+     * @param  array<string, ?string>  $from
+     * @param  array<string, ?string>  $to
+     */
+    private function repeatedNumber(array $from, array $to): OrderInvoice
+    {
+        $order = $this->order($from);
+        $handled = $this->ingest($order);
+        $this->assertNotNull($handled->okp_status);
+
+        return OrderInvoice::factory()->create([
+            'order_id' => $this->order($to + ['order_number' => 'ORD-OTHER', 'supplier_id' => $order->supplier_id])->id,
+            'invoice_number' => ' inv-buy-1 ',
+            'invoice_date' => '2026-09-10',
+            'approval_status' => 'pending',
+            'okp_status' => null,
+        ]);
+    }
+
+    private function assertApprovalRefused(OrderInvoice $invoice): void
+    {
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        try {
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+            $this->fail('An invoice the other flow has handled must not be approved');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('already handled for the other payer', implode(' ', $e->errors()['approval_status']));
+        }
+
+        $invoice->refresh();
+        $this->assertSame('pending', $invoice->approval_status);
+        $this->assertNull($invoice->approved_at);
+        $this->assertNull($invoice->approved_by);
+    }
+
+    /**
+     * @param  array<string, ?string>  $from
+     * @param  array<string, ?string>  $to
+     */
+    #[DataProvider('repeatedNumbers')]
+    public function test_a_number_the_other_flow_handled_cannot_be_approved_by_hand(array $from, array $to, string $state): void
+    {
+        $invoice = $this->repeatedNumber($from, $to);
+
+        match ($state) {
+            'on' => null,
+            'off' => config(['leasing.purchase_okp_mode' => 'off']),
+            'before the cutoff' => config([
+                'leasing.okp_invoices_from' => '2026-09-11',
+                'leasing.purchase_okp_invoices_from' => '2026-09-11',
+            ]),
+            'settled' => $invoice->forceFill(['ap_status' => 'paid'])->save(),
+        };
+
+        $this->assertApprovalRefused($invoice);
+    }
+
+    public function test_clearing_the_funding_of_a_handled_purchase_does_not_free_its_approval(): void
+    {
+        $order = $this->order();
+        $invoice = $this->ingest($order);
+        $order->refresh()->update(['funding_account' => null]);
+        $this->assertApprovalRefused($invoice->refresh());
+
+        $invoice->forceFill(['okp_status' => null])->save();
+        $this->assertApprovalRefused($invoice->refresh());
+    }
+
+    public function test_the_queue_and_the_api_refuse_a_number_the_other_flow_handled(): void
+    {
+        $invoice = $this->repeatedNumber(self::AS_LEASE, self::AS_PURCHASE);
+        $actor = User::factory()->superuser()->create();
+
+        $this->actingAs($actor, 'web')
+            ->patch(route('reports.procurement.invoice-approval.update', $invoice->id), ['approval_status' => 'approved'])
+            ->assertSessionHasErrors('approval_status');
+        $this->assertSame('pending', $invoice->refresh()->approval_status);
+
+        $this->actingAsForApi($actor)
+            ->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved'])
+            ->assertStatus(422)
+            ->assertJsonPath('status', 'error');
+        $this->assertSame('pending', $invoice->refresh()->approval_status);
+    }
+
+    public function test_an_approval_already_given_can_still_be_resaved_disputed_and_reopened(): void
+    {
+        $invoice = $this->repeatedNumber(self::AS_LEASE, self::AS_PURCHASE);
+        $actor = User::factory()->superuser()->create();
+        $invoice->forceFill(['approval_status' => 'approved', 'approved_at' => '2026-09-15 10:00:00', 'approved_by' => $actor->id])->save();
+        $other = User::factory()->superuser()->create();
+        $this->actingAs($other);
+        $approval = app(InvoiceApproval::class);
+
+        $invoice = $approval->apply($invoice, $other, ['approval_status' => 'approved', 'notes' => 'Filed']);
+        $this->assertSame('Filed', $invoice->refresh()->notes);
+        $this->assertSame('2026-09-15 10:00:00', $invoice->approved_at->toDateTimeString());
+        $this->assertEquals($actor->id, $invoice->approved_by);
+
+        $this->assertSame('disputed', $approval->apply($invoice, $other, ['approval_status' => 'disputed'])->approval_status);
+        $this->assertSame('pending', $approval->apply($invoice, $other, ['approval_status' => 'pending'])->approval_status);
+        $this->assertApprovalRefused($invoice->refresh());
+    }
+
+    public function test_approval_with_no_flow_record_is_unchanged(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'off', 'leasing.okp_invoices_from' => '']);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        foreach ([self::AS_PURCHASE, self::AS_LEASE, ['funding_account' => null]] as $i => $funding) {
+            $invoice = $this->ingest($this->order($funding + ['order_number' => 'ORD-PLAIN-'.$i]), 'INV-PLAIN-'.$i);
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+            $this->assertSame('approved', $invoice->refresh()->approval_status);
+        }
+        $this->assertSame(0, OkayToPayFlowRecord::count());
+    }
+
     public function test_an_account_off_the_purchase_list_is_not_a_purchase(): void
     {
         config(['leasing.purchase_okp_funding_accounts' => ['purchase_curriculum']]);
