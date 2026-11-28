@@ -86,7 +86,7 @@ class OkayToPayMail extends BaseMailable
     {
         $order = $this->invoice->order;
 
-        return [
+        $data = [
             'sample' => $this->sample,
             'invoice' => $this->invoice,
             'order' => $order,
@@ -105,6 +105,45 @@ class OkayToPayMail extends BaseMailable
             'signature' => $this->fromAddress()->name ?: $this->fromAddress()->address,
         ];
 
+        return $this->clean($data);
+    }
+
+    /**
+     * A purchase email's data with every value made safe for Markdown. A
+     * lease email's is left as it is.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    protected function clean(array $data): array
+    {
+        return $this->flow->forPurchases() ? CleanEmailValue::data($data) : $data;
+    }
+
+    /**
+     * Laravel adds this class's public properties to a view after the data it
+     * was given, so without this a view would get the records as they are.
+     *
+     * @return array<string, mixed>
+     */
+    public function buildViewData()
+    {
+        $data = parent::buildViewData();
+
+        return array_merge($data, $this->clean(array_intersect_key($data, ['invoice' => true, 'invoices' => true])));
+    }
+
+    /**
+     * The same for plain text that is not read as Markdown.
+     *
+     * @template T
+     *
+     * @param  T  $value
+     * @return T|string
+     */
+    protected function cleanLine(mixed $value): mixed
+    {
+        return $this->flow->forPurchases() ? CleanEmailValue::line($value) : $value;
     }
 
     /**
@@ -204,13 +243,13 @@ class OkayToPayMail extends BaseMailable
     {
         $order = $this->invoice->order;
 
-        return [
+        return array_map($this->cleanLine(...), [
             'supplier' => $order->supplier->name ?? '',
             'invoice' => $this->invoice->invoice_number,
             'schedule' => (string) ($order->lease_schedule ?? ''),
             'purchase_order' => (string) $this->purchaseOrderNumber(),
             'total' => OkayToPay::money($this->invoice->total),
-        ];
+        ]);
     }
 
     /**
