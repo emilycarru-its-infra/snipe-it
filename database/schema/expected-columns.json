@@ -1216,6 +1216,13 @@
         "routing_digest",
         "status"
     ],
+    "okay_to_pay_flows": [
+        "created_at",
+        "flow",
+        "id",
+        "invoice_id",
+        "invoice_key"
+    ],
     "okay_to_pay_legacy_settlements": [
         "created_at",
         "id",

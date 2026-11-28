@@ -11,6 +11,7 @@ use App\Models\OrderInvoice;
 use App\Models\User;
 use App\Services\Leasing\OkayToPay;
 use App\Services\Leasing\OkayToPayAcceptance;
+use App\Services\Leasing\OkayToPayFlow;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -52,6 +53,7 @@ class InvoiceApproval
                 if ($reasons) {
                     throw ValidationException::withMessages(['approval_status' => implode(' ', $reasons)]);
                 }
+                OkayToPayFlow::for($invoice)->remember($invoice);
             }
 
             $before = $this->signature($invoice);
@@ -79,12 +81,13 @@ class InvoiceApproval
                 $invoice->approved_by = null;
             }
 
-            // Once the lessor has been told to pay, the signature behind it
+            // Once whoever pays has been told to, the signature behind it
             // is evidence: no status change may rewrite or clear it.
             if (($invoice->okp_status === OkayToPay::SENT || $invoice->okp_sent_at !== null)
                 && $invoice->isDirty(['approved_at', 'approved_by'])) {
                 throw ValidationException::withMessages([
-                    'approval_status' => trans('admin/purchase-orders/general.invoice_approval_okp_sent'),
+                    'approval_status' => trans('admin/purchase-orders/general.'.(OkayToPayFlow::for($invoice)->forPurchases()
+                        ? 'invoice_approval_okp_sent_purchase' : 'invoice_approval_okp_sent')),
                 ]);
             }
 

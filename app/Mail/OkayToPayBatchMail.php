@@ -4,6 +4,7 @@ namespace App\Mail;
 
 use App\Models\OrderInvoice;
 use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayFlow;
 use Illuminate\Mail\Mailables\Attachment;
 use Illuminate\Mail\Mailables\Content;
 use Illuminate\Mail\Mailables\Envelope;
@@ -20,7 +21,10 @@ class OkayToPayBatchMail extends OkayToPayMail
         if ($this->invoices->isEmpty() || $this->invoices->pluck('order_id')->unique()->count() !== 1) {
             throw new \InvalidArgumentException('A payment email must contain invoices for one order.');
         }
-        parent::__construct($this->invoices->first());
+        if (OkayToPayFlow::mixesPurchaseOrders($this->invoices)) {
+            throw new \InvalidArgumentException('A payment email for a purchase must be for one purchase order.');
+        }
+        parent::__construct($this->invoices->first(), flow: OkayToPayFlow::for($this->invoices->first()));
     }
 
     public function envelope(): Envelope
@@ -30,9 +34,12 @@ class OkayToPayBatchMail extends OkayToPayMail
         }
         $from = $this->fromAddress();
 
-        return new Envelope(from: $from, replyTo: [$from], subject: $this->overriddenSubject(OkayToPay::KEY,
-            trans('mail.okay_to_pay_batch_subject', ['supplier' => $this->invoice->order->supplier?->name,
-                'order' => $this->invoice->order->order_number])));
+        return new Envelope(from: $from, replyTo: [$from], subject: $this->overriddenSubject($this->flow->key,
+            trans($this->flow->forPurchases() ? 'mail.okay_to_pay_purchase_batch_subject' : 'mail.okay_to_pay_batch_subject', [
+                'supplier' => $this->invoice->order->supplier?->name,
+                'order' => $this->invoice->order->order_number,
+                'purchase_order' => $this->purchaseOrderNumber(),
+            ])));
     }
 
     public function content(): Content
@@ -41,9 +48,9 @@ class OkayToPayBatchMail extends OkayToPayMail
             return new Content(htmlString: $this->frozenHtml);
         }
         $sections = $this->invoices->map(function (OrderInvoice $invoice) {
-            $single = new OkayToPayMail($invoice);
+            $single = new OkayToPayMail($invoice, flow: $this->flow);
             $data = $single->viewData();
-            $content = $single->bodyContent(OkayToPay::KEY, 'notifications.markdown.okay-to-pay', $data);
+            $content = $single->bodyContent($this->flow->key, 'notifications.markdown.okay-to-pay', $data);
             $data['custom_body'] = $content->markdown === 'mail.markdown.dynamic' ? ($content->with['body'] ?? null) : null;
 
             return $data;
@@ -51,6 +58,7 @@ class OkayToPayBatchMail extends OkayToPayMail
 
         return new Content(markdown: 'notifications.markdown.okay-to-pay-batch', with: [
             'sections' => $sections, 'order' => $this->invoice->order,
+            'purchase' => $this->flow->forPurchases(), 'purchase_order' => $this->purchaseOrderNumber(),
             'total' => OkayToPay::money($this->invoices->sum('total')),
             'signature' => $this->fromAddress()->name ?: $this->fromAddress()->address,
         ]);
@@ -63,7 +71,7 @@ class OkayToPayBatchMail extends OkayToPayMail
         }
         $csv = '';
         foreach ($this->invoices as $index => $invoice) {
-            $part = (new OkayToPayMail($invoice))->csv();
+            $part = (new OkayToPayMail($invoice, flow: $this->flow))->csv();
             $csv .= $index === 0 ? $part : substr($part, strpos($part, "\n") + 1);
         }
 
