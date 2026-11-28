@@ -5,7 +5,8 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 
 /**
- * Which flow first handled an invoice, kept by row and by vendor identity so
+ * Which flow handled an invoice, and for a lease which lessor, kept by row
+ * and by vendor identity so
  * reclassifying, renumbering, deleting or re-importing it cannot move it to
  * the other payer.
  */
@@ -17,7 +18,7 @@ class OkayToPayFlowRecord extends Model
 
     protected $guarded = ['id'];
 
-    protected $casts = ['created_at' => 'datetime'];
+    protected $casts = ['created_at' => 'datetime', 'invoice_id' => 'integer', 'lessor_id' => 'integer'];
 
     protected static function booted(): void
     {

@@ -95,6 +95,7 @@ class OkayToPay
     public function consider(OrderInvoice $invoice, bool $defer = true): void
     {
         OkayToPayHistory::protect($invoice);
+        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
         if ($this->mode($invoice) === 'off' || ! $this->applies($invoice) || $invoice->okp_status === self::SENT || OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
             return;
         }
@@ -106,6 +107,7 @@ class OkayToPay
         }
 
         if (OkayToPayHistory::blocked($invoice)) {
+            OkayToPayFlow::for($invoice)->remember($invoice);
             $this->hold($invoice, [trans('admin/purchase-orders/general.okp_reason_historical_settlement')]);
 
             return;
@@ -390,6 +392,7 @@ class OkayToPay
 
         $ready = collect();
         foreach ($invoices as $invoice) {
+            app(OkayToPayFlowEvidence::class)->reconcile($invoice);
             $flow = OkayToPayFlow::for($invoice);
             if ($flow->mode() === 'off') {
                 continue;
@@ -649,6 +652,8 @@ class OkayToPay
                 'invoice_key' => hash('sha256', $current->order->supplier_id."\n".mb_strtolower(trim($current->invoice_number))),
                 'acceptance_id' => $evidence->id,
                 'fingerprint' => $evidence->fingerprint,
+                'flow' => $flow->key,
+                'lessor_id' => $flow->lessorIdFor($current),
                 'status' => self::SENDING,
                 'recipients' => implode(', ', $to),
                 'cc' => implode(', ', $cc),
@@ -674,6 +679,9 @@ class OkayToPay
         app(LessorGuard::class)->forgetPrefixes();
         $reasons = $this->mismatches($checked);
         $flow = OkayToPayFlow::for($checked);
+        if ($delivery->flow !== $flow->key || $delivery->lessor_id !== $flow->lessorIdFor($checked)) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_other_flow');
+        }
         $currentTo = $flow->recipients();
         $currentCc = $flow->cc();
         if (! $this->dueForSending($checked, reserved: true) || $flow->mode() === 'off' || ! $this->applies($checked)

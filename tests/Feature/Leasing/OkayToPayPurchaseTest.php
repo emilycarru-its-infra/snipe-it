@@ -12,6 +12,7 @@ use App\Models\Asset;
 use App\Models\EmailTemplate;
 use App\Models\OkayToPayDelivery;
 use App\Models\OkayToPayFlowRecord;
+use App\Models\OkayToPayLegacySettlement;
 use App\Models\Order;
 use App\Models\OrderInvoice;
 use App\Models\PurchaseOrder;
@@ -24,11 +25,12 @@ use App\Services\Leasing\LessorGuard;
 use App\Services\Leasing\OkayToPay;
 use App\Services\Leasing\OkayToPayAcceptance;
 use App\Services\Leasing\OkayToPayFlow;
+use App\Services\Leasing\OkayToPayFlowEvidence;
+use App\Services\Leasing\OkayToPayHistory;
 use App\Services\SupplierAccounts;
 use Illuminate\Mail\MailManager;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Mailer\Transport\TransportInterface;
@@ -1006,6 +1008,36 @@ class OkayToPayPurchaseTest extends TestCase
         $this->assertApprovalRefused($invoice->refresh());
     }
 
+    private const AS_OTHER_LEASE = ['funding_account' => 'lease_admin', 'lease_schedule' => '800200-003'];
+
+    private function otherLessor(): Supplier
+    {
+        $lessor = Supplier::firstOrCreate(['name' => 'Lessor Two'], ['email' => 'rep@second.test']);
+        Asset::factory()->create(['lease_contract_id' => '800200-001', 'lessor_id' => $lessor->id]);
+
+        return $lessor;
+    }
+
+    public function test_a_number_handled_for_one_lessor_cannot_be_approved_for_another(): void
+    {
+        $this->otherLessor();
+        $invoice = $this->repeatedNumber(self::AS_LEASE, self::AS_OTHER_LEASE);
+        $this->assertFalse(app(OkayToPay::class)->applies($invoice));
+        $actor = User::factory()->superuser()->create();
+
+        $this->actingAs($actor, 'web')
+            ->patch(route('reports.procurement.invoice-approval.update', $invoice->id), ['approval_status' => 'approved'])
+            ->assertSessionHasErrors('approval_status');
+        $this->assertSame('pending', $invoice->refresh()->approval_status);
+
+        $this->assertApprovalRefused($invoice);
+
+        $this->actingAsForApi($actor)
+            ->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved'])
+            ->assertStatus(422);
+        $this->assertSame('pending', $invoice->refresh()->approval_status);
+    }
+
     public function test_an_account_off_the_purchase_list_is_not_a_purchase(): void
     {
         config(['leasing.purchase_okp_funding_accounts' => ['purchase_curriculum']]);
@@ -1069,45 +1101,434 @@ class OkayToPayPurchaseTest extends TestCase
         $this->assertSame(1, $this->dispatchDue());
     }
 
-    public function test_the_migration_gives_everything_already_handled_to_the_lease_flow(): void
+    public function test_the_same_lessor_keeps_its_record_and_still_sends_automatically(): void
     {
-        $default = DB::getDefaultConnection();
-        config(['database.connections.okp_flows' => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '']]);
-        DB::setDefaultConnection('okp_flows');
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $lessor = Supplier::where('name', 'Lessor One')->firstOrFail();
+        $this->assertSame([$lessor->id], OkayToPayFlowRecord::pluck('lessor_id')->all());
+
+        // Another schedule with the same lessor is the same payer.
+        $invoice->order->update(['lease_schedule' => '700100-010']);
+        $this->accept($invoice->refresh());
+        $this->assertNull(OkayToPayFlow::approvalConflict($invoice));
+        $this->assertSame(1, $this->dispatchDue());
+
+        $delivery = OkayToPayDelivery::firstOrFail();
+        $this->assertSame([OkayToPayFlow::LEASE, $lessor->id], [$delivery->flow, $delivery->lessor_id]);
+        $this->assertSame([$lessor->id], OkayToPayFlowRecord::pluck('lessor_id')->all());
+    }
+
+    private function moveToOtherLessor(Order $order, string $how): void
+    {
+        $other = Supplier::where('name', 'Lessor Two')->firstOrFail();
+        match ($how) {
+            'schedule' => DB::table('orders')->where('id', $order->id)->update(['lease_schedule' => '800200-003']),
+            'assets' => DB::table('assets')->where('lease_contract_id', '700100-001')->update(['lessor_id' => $other->id]),
+            'prefix' => DB::table('assets')->where('lease_contract_id', '700100-001')->update(['lessor_id' => null])
+                + DB::table('suppliers')->where('id', $other->id)->update(['contract_prefixes' => '700100']),
+        };
+        app(LessorGuard::class)->forgetPrefixes();
+        config([
+            'leasing.okp_lessor' => 'Lessor Two',
+            'leasing.okp_to' => 'rep@second.test',
+            'leasing.okp_cc' => 'team@example.test',
+        ]);
+    }
+
+    /** @return array<string, array{string}> */
+    public static function lessorChanges(): array
+    {
+        return ['schedule' => ['schedule'], 'assets' => ['assets'], 'prefix' => ['prefix']];
+    }
+
+    #[DataProvider('lessorChanges')]
+    public function test_a_recorded_lease_never_moves_to_another_lessor(string $how): void
+    {
+        $this->otherLessor();
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $before = OkayToPayFlowRecord::pluck('lessor_id')->all();
+        $this->moveToOtherLessor($invoice->order, $how);
+        $invoice = $invoice->fresh();
+        $this->assertTrue(app(OkayToPay::class)->applies($invoice));
+
         try {
-            Schema::create('orders', function ($table) {
-                $table->id();
-                $table->unsignedBigInteger('supplier_id')->nullable();
-            });
-            Schema::create('order_invoices', function ($table) {
-                $table->id();
-                $table->unsignedBigInteger('order_id');
-                $table->string('invoice_number');
-                $table->string('okp_status')->nullable();
-            });
-            Schema::create('okay_to_pay_deliveries', function ($table) {
-                $table->id();
-                $table->unsignedBigInteger('invoice_id');
-                $table->string('invoice_key', 64);
-            });
-            DB::table('orders')->insert(['id' => 1, 'supplier_id' => 7]);
-            DB::table('order_invoices')->insert([
-                ['id' => 1, 'order_id' => 1, 'invoice_number' => ' INV-Held ', 'okp_status' => 'held'],
-                ['id' => 2, 'order_id' => 1, 'invoice_number' => 'INV-NONE', 'okp_status' => null],
-            ]);
-            // Its invoice row has since been deleted.
-            DB::table('okay_to_pay_deliveries')->insert(['invoice_id' => 9, 'invoice_key' => 'claimed-key']);
-
-            (require database_path('migrations/2026_11_28_130000_create_okay_to_pay_flows.php'))->up();
-
-            $rows = DB::table('okay_to_pay_flows')->orderBy('invoice_id')->get();
-            $this->assertSame([1, 9], $rows->pluck('invoice_id')->map(fn ($id) => (int) $id)->all());
-            $this->assertSame([hash('sha256', "7\ninv-held"), 'claimed-key'], $rows->pluck('invoice_key')->all());
-            $this->assertSame([OkayToPayFlow::LEASE], $rows->pluck('flow')->unique()->all());
-        } finally {
-            DB::setDefaultConnection($default);
-            DB::purge('okp_flows');
+            $this->accept($invoice);
+            $this->fail('Acceptance must not move an invoice to another lessor');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('was already handled', implode(' ', $e->errors()['decision']));
         }
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertApprovalRefused($invoice->fresh());
+        $this->assertSame($before, OkayToPayFlowRecord::pluck('lessor_id')->all());
+        Mail::assertNothingSent();
+    }
+
+    #[DataProvider('lessorChanges')]
+    public function test_a_claim_for_one_lessor_is_never_handed_to_another(string $how): void
+    {
+        $this->otherLessor();
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        OkayToPayDelivery::created(fn () => $this->moveToOtherLessor($invoice->order, $how));
+
+        try {
+            $this->assertSame(0, $this->dispatchDue());
+            Mail::assertNothingSent();
+            $delivery = OkayToPayDelivery::firstOrFail();
+            $this->assertSame('blocked', $delivery->status);
+            $this->assertStringContainsString('was already handled', $delivery->error);
+        } finally {
+            OkayToPayDelivery::flushEventListeners();
+        }
+    }
+
+    public function test_changing_only_the_configured_lessor_never_sends(): void
+    {
+        $this->otherLessor();
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        config(['leasing.okp_lessor' => 'Lessor Two', 'leasing.okp_to' => 'rep@second.test', 'leasing.okp_cc' => '']);
+
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        Mail::assertNothingSent();
+    }
+
+    public function test_an_unknown_or_disagreeing_lessor_is_never_a_match(): void
+    {
+        $lessor = Supplier::where('name', 'Lessor One')->firstOrFail();
+        foreach ([[0], [$lessor->id, 0], [$lessor->id, $this->otherLessor()->id]] as $i => $ids) {
+            $invoice = OrderInvoice::factory()->create([
+                'order_id' => $this->order(self::AS_LEASE + ['order_number' => 'ORD-IDS-'.$i])->id,
+                'invoice_number' => 'INV-IDS-'.$i, 'invoice_date' => '2026-09-10',
+                'approval_status' => 'pending', 'okp_status' => null,
+            ]);
+            foreach ($ids as $id) {
+                OkayToPayFlow::add($invoice->id, null, OkayToPayFlow::LEASE, $id);
+            }
+            $this->assertSame(count($ids), OkayToPayFlow::records($invoice)->count());
+            $this->assertTrue(OkayToPayFlow::lease()->conflictsWith($invoice));
+            $this->assertApprovalRefused($invoice);
+        }
+    }
+
+    /** Leave things as a build that recorded no payer would have. */
+    private function asOldBuild(): void
+    {
+        DB::table('okay_to_pay_flows')->delete();
+        DB::table('okay_to_pay_deliveries')->update(['flow' => null, 'lessor_id' => null]);
+    }
+
+    /** @return array<string, array{bool, bool}> */
+    public static function upgrades(): array
+    {
+        return [
+            'queued, backfilled' => [true, true],
+            'queued during the deploy' => [true, false],
+            'held, backfilled' => [false, true],
+            'held during the deploy' => [false, false],
+        ];
+    }
+
+    #[DataProvider('upgrades')]
+    public function test_an_unsent_lease_still_sends_after_the_upgrade(bool $queued, bool $backfilled): void
+    {
+        $invoice = $this->ingest($this->order(self::AS_LEASE));
+        if ($queued) {
+            $this->accept($invoice);
+        }
+        $this->asOldBuild();
+        if ($backfilled) {
+            app(OkayToPayFlowEvidence::class)->backfill();
+        }
+        if (! $queued) {
+            $this->accept($invoice->refresh());
+        }
+
+        $this->assertSame(1, $this->dispatchDue());
+        $this->assertSame(OkayToPay::SENT, $invoice->refresh()->okp_status);
+        $this->assertSame([Supplier::where('name', 'Lessor One')->value('id')], OkayToPayFlowRecord::pluck('lessor_id')->all());
+    }
+
+    public function test_a_lessor_that_could_not_be_told_is_filled_in_once_while_unsent(): void
+    {
+        $invoice = $this->ingest($this->order(['lease_schedule' => '900300-001'] + self::AS_LEASE));
+        $this->assertSame([0], OkayToPayFlowRecord::pluck('lessor_id')->all());
+
+        $lessor = Supplier::where('name', 'Lessor One')->firstOrFail();
+        Asset::factory()->create(['lease_contract_id' => '900300-001', 'lessor_id' => $lessor->id]);
+        app(OkayToPay::class)->consider($invoice->refresh());
+        $this->assertSame([$lessor->id], OkayToPayFlowRecord::pluck('lessor_id')->all());
+
+        $this->accept($invoice->refresh());
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    /** @return array<string, array{string, bool}> */
+    public static function oldRows(): array
+    {
+        return [
+            'queued' => ['queued', true],
+            'held' => ['held', true],
+            'sent with no claim' => ['sent', false],
+            'uncertain with no claim' => ['uncertain', false],
+            'sent date only' => ['sent date', false],
+            'approved, not sent' => ['approved', false],
+            'approved, then reopened' => ['reopened', false],
+            'settled' => ['settled', false],
+            'number already claimed' => ['claimed elsewhere', false],
+            'schedule with no known lessor' => ['no lessor', false],
+        ];
+    }
+
+    #[DataProvider('oldRows')]
+    public function test_the_backfill_names_a_lessor_only_for_rows_proven_unsent(string $case, bool $known): void
+    {
+        $this->otherLessor();
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        if ($case === 'reopened') {
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'pending']);
+        }
+        match ($case) {
+            'queued', 'reopened' => null,
+            'held' => $this->setRow($invoice, ['okp_status' => 'held']),
+            'sent', 'uncertain' => $this->setRow($invoice, ['okp_status' => $case]),
+            'sent date' => $this->setRow($invoice, ['okp_sent_at' => now()]),
+            'approved' => $this->setRow($invoice, ['approval_status' => 'approved']),
+            'settled' => $this->settle($invoice),
+            'claimed elsewhere' => $this->claim(999999, OkayToPayHistory::identityKey($invoice->order->supplier_id, 'INV-BUY-1')),
+            'no lessor' => DB::table('orders')->where('id', $invoice->order_id)->update(['lease_schedule' => '999999-001']),
+        };
+        $this->asOldBuild();
+
+        $evidence = app(OkayToPayFlowEvidence::class);
+        $evidence->backfill();
+        $expected = $known ? Supplier::where('name', 'Lessor One')->value('id') : 0;
+        $records = fn () => OkayToPayFlowRecord::where('invoice_id', $invoice->id)->pluck('lessor_id')->all();
+        $this->assertSame([$expected], $records());
+
+        $evidence->backfill();
+        $this->assertSame([$expected], $records());
+
+        if ($known) {
+            // Once known, running it again on another lessor's schedule changes nothing.
+            DB::table('orders')->where('id', $invoice->order_id)->update(['lease_schedule' => '800200-003']);
+            $evidence->backfill();
+            $evidence->reconcile($invoice->fresh());
+            $this->assertSame([$expected], $records());
+        } else {
+            $evidence->reconcile($invoice->fresh());
+            $this->assertSame([0], $records());
+            $this->assertNotNull(OkayToPayFlow::approvalConflict($invoice->fresh()));
+        }
+    }
+
+    /** @param  array<string, mixed>  $values */
+    private function setRow(OrderInvoice $invoice, array $values): void
+    {
+        DB::table('order_invoices')->where('id', $invoice->id)->update($values);
+    }
+
+    private function settle(OrderInvoice $invoice, string $reason = 'previously_sent'): void
+    {
+        OkayToPayLegacySettlement::create([
+            'invoice_id' => $invoice->id,
+            'supplier_id' => $invoice->order->supplier_id,
+            'invoice_number' => $invoice->invoice_number,
+            'invoice_key' => OkayToPayHistory::identityKey($invoice->order->supplier_id, $invoice->invoice_number),
+            'reason' => $reason,
+            'snapshot' => [],
+            'created_at' => now(),
+        ]);
+    }
+
+    private function claim(int $invoiceId, string $key): void
+    {
+        OkayToPayDelivery::create([
+            'invoice_id' => $invoiceId, 'invoice_key' => $key, 'acceptance_id' => 999999, 'fingerprint' => str_repeat('0', 64),
+            'status' => 'sent', 'recipients' => 'lessor@lessor.test', 'cc' => '', 'payload' => '{}',
+            'payload_digest' => '', 'routing_digest' => '', 'claimed_at' => now(),
+        ]);
+    }
+
+    /** @return array<string, array{string, bool}> */
+    public static function oldClaims(): array
+    {
+        return [
+            'frozen schedule, after the order moved' => ['order moved', true],
+            'frozen schedule, after the row was deleted' => ['row deleted', true],
+            'no acceptance' => ['no acceptance', false],
+            'another acceptance' => ['wrong acceptance', false],
+            'a billed device was another lessor\'s' => ['other device', false],
+            'told someone else' => ['other recipient', false],
+            'told only us' => ['internal recipient', false],
+            'frozen schedule has no known lessor' => ['unknown schedule', false],
+        ];
+    }
+
+    #[DataProvider('oldClaims')]
+    public function test_the_backfill_judges_a_claim_once_and_only_on_what_was_frozen(string $case, bool $known): void
+    {
+        $other = $this->otherLessor();
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $this->assertSame(1, $this->dispatchDue());
+        $acceptance = app(OkayToPayAcceptance::class)->latest($invoice);
+        $snapshot = $acceptance->snapshot;
+        $freeze = fn (array $facts) => DB::table('okay_to_pay_acceptances')->where('id', $acceptance->id)->update(['snapshot' => json_encode($facts)]);
+        $claims = DB::table('okay_to_pay_deliveries');
+
+        switch ($case) {
+            case 'order moved':
+                DB::table('orders')->where('id', $invoice->order_id)->update(['lease_schedule' => '800200-003']);
+                config(['leasing.okp_lessor' => 'Lessor Two']);
+                break;
+            case 'row deleted':
+                $invoice->refresh()->delete();
+                break;
+            case 'no acceptance':
+                $claims->update(['acceptance_id' => 999999]);
+                break;
+            case 'wrong acceptance':
+                $claims->update(['fingerprint' => str_repeat('0', 64)]);
+                break;
+            case 'other device':
+                $snapshot['lines'][0][13] = $other->id;
+                $freeze($snapshot);
+                break;
+            case 'other recipient':
+                $claims->update(['cc' => 'rep@second.test']);
+                break;
+            case 'internal recipient':
+                $claims->update(['recipients' => 'team@example.test', 'cc' => '']);
+                break;
+            case 'unknown schedule':
+                $snapshot['order'][6] = '999999-001';
+                $freeze($snapshot);
+                break;
+        }
+        $this->asOldBuild();
+        app(OkayToPayFlowEvidence::class)->backfill();
+
+        $expected = $known ? Supplier::where('name', 'Lessor One')->value('id') : 0;
+        $check = function () use ($expected, $invoice) {
+            $this->assertSame([$expected], OkayToPayFlowRecord::where('invoice_id', $invoice->id)->pluck('lessor_id')->unique()->values()->all());
+            $this->assertSame($expected, OkayToPayDelivery::firstOrFail()->lessor_id);
+        };
+        $check();
+
+        // A prefix or address that changes later cannot change what was decided.
+        DB::table('suppliers')->where('name', 'Lessor One')->update(['email' => 'new@elsewhere.test']);
+        DB::table('okay_to_pay_acceptances')->where('id', $acceptance->id)->update(['snapshot' => json_encode($acceptance->snapshot)]);
+        app(OkayToPayFlowEvidence::class)->backfill();
+        $check();
+    }
+
+    public function test_the_migration_can_carry_on_after_stopping_part_way(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $this->asOldBuild();
+
+        (require database_path('migrations/2026_11_28_130000_create_okay_to_pay_flows.php'))->up();
+        $this->assertSame([$invoice->id], OkayToPayFlowRecord::pluck('invoice_id')->all());
+    }
+
+    public function test_a_claim_made_by_the_old_build_during_the_deploy_still_blocks(): void
+    {
+        $order = $this->order(self::AS_LEASE);
+        $this->accept($this->ingest($order));
+        $this->assertSame(1, $this->dispatchDue());
+        $this->asOldBuild();
+        DB::table('order_invoices')->delete();
+        DB::table('okay_to_pay_legacy_settlements')->delete();
+
+        $invoice = OrderInvoice::factory()->create([
+            'order_id' => $this->order(self::AS_PURCHASE + ['order_number' => 'ORD-OTHER', 'supplier_id' => $order->supplier_id])->id,
+            'invoice_number' => 'INV-BUY-1', 'approval_status' => 'pending', 'okp_status' => null,
+        ]);
+        $this->assertApprovalRefused($invoice);
+    }
+
+    public function test_a_past_send_known_only_from_its_settlement_still_blocks(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $invoice = OrderInvoice::factory()->create([
+            'order_id' => $this->order()->id, 'invoice_number' => 'INV-BUY-1', 'approval_status' => 'pending', 'okp_status' => null,
+        ]);
+        $gone = clone $invoice;
+        $gone->id = 999999;
+        $this->settle($gone);
+        $this->assertApprovalRefused($invoice);
+
+        // An ordinary approval told nobody, so it is no record of a payer.
+        $plain = OrderInvoice::factory()->create([
+            'order_id' => $invoice->order_id, 'invoice_number' => 'INV-PLAIN', 'approval_status' => 'pending', 'okp_status' => null,
+        ]);
+        $this->settle($plain, 'legacy_approved');
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        app(InvoiceApproval::class)->apply($plain, $actor, ['approval_status' => 'approved']);
+        $this->assertSame('approved', $plain->refresh()->approval_status);
+    }
+
+    /** @return array<string, array{string, bool}> */
+    public static function identityEdits(): array
+    {
+        $cases = [];
+        foreach (['renumbered', 'new vendor', 'renumbered twice'] as $edit) {
+            $cases[$edit] = [$edit, false];
+            $cases["$edit, then deleted"] = [$edit, true];
+        }
+
+        return $cases;
+    }
+
+    #[DataProvider('identityEdits')]
+    public function test_a_record_follows_an_invoice_to_its_new_vendor_or_number(string $edit, bool $deleted): void
+    {
+        $order = $this->order(self::AS_LEASE);
+        $handled = $this->ingest($order);
+        $supplierId = $order->supplier_id;
+        $number = 'INV-NEW';
+
+        if ($edit === 'new vendor') {
+            $number = 'INV-BUY-1';
+            $supplierId = Supplier::factory()->create()->id;
+            $order->refresh()->update(['supplier_id' => $supplierId]);
+        } else {
+            $handled->update(['invoice_number' => 'INV-NEW']);
+            if ($edit === 'renumbered twice') {
+                $handled->update(['invoice_number' => 'INV-NEWEST']);
+            }
+        }
+        if ($deleted) {
+            $handled->refresh()->delete();
+        }
+
+        $invoice = OrderInvoice::factory()->create([
+            'order_id' => $this->order(self::AS_PURCHASE + ['order_number' => 'ORD-OTHER', 'supplier_id' => $supplierId])->id,
+            'invoice_number' => $number, 'approval_status' => 'pending', 'okp_status' => null,
+        ]);
+        $this->assertApprovalRefused($invoice);
+    }
+
+    public function test_the_vendor_is_locked_before_the_first_ordinary_read(): void
+    {
+        if (DB::getDriverName() !== 'mysql') {
+            $this->markTestSkipped('Only MySQL shows the locking reads in its SQL.');
+        }
+
+        $invoice = $this->ingest($this->order(self::AS_LEASE));
+        DB::enableQueryLog();
+        app(OkayToPayAcceptance::class)->lockFacts($invoice->fresh());
+        $queries = collect(DB::getQueryLog())->pluck('query')->skip(1)->values();
+        DB::disableQueryLog();
+
+        $plain = $queries->search(fn ($sql) => ! str_contains($sql, 'for update'));
+        $vendor = $queries->search(fn ($sql) => str_contains($sql, 'from `suppliers`') && str_contains($sql, 'for update'));
+        $this->assertNotFalse($vendor);
+        $this->assertLessThan($plain, $vendor);
     }
 
     /** @return array<string, array{string}> */
