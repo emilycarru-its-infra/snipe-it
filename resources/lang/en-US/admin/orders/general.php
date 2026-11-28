@@ -91,6 +91,7 @@ return [
     'allocated' => 'Allocated — :tag now carries the serial, and the requester has been told it shipped.',
     'allocate_no_serial' => 'That arrival has no serial number to allocate.',
     'allocate_not_waiting' => 'That request is not waiting — it already has hardware or is not a store order.',
+    'allocate_not_arrival' => 'That device is not a new arrival, so it cannot be allocated.',
     'allocate_model_mismatch' => 'Different model — a request is only filled by the machine that was ordered.',
     'allocate_note' => 'Serial allocated from arrival :tag (CDW order :order).',
     'allocation_from_order' => 'from order',

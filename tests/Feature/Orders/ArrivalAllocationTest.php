@@ -30,7 +30,7 @@ class ArrivalAllocationTest extends TestCase
     {
         parent::setUp();
         $this->pending = Statuslabel::factory()->create([
-            'name' => 'New (Ordered)', 'pending' => 1, 'archived' => 0, 'deployable' => 0,
+            'name' => 'New (Arrived)', 'pending' => 1, 'archived' => 0, 'deployable' => 0,
         ]);
     }
 
@@ -166,5 +166,66 @@ class ArrivalAllocationTest extends TestCase
             ->assertOk()
             ->assertSee('C02LONELY1', false)
             ->assertSee('it stays as stock', false);
+    }
+
+    private function pendingLabel(string $name): Statuslabel
+    {
+        return Statuslabel::factory()->create([
+            'name' => $name, 'pending' => 1, 'archived' => 0, 'deployable' => 0,
+        ]);
+    }
+
+    public function test_only_intake_statuses_count_as_arrivals()
+    {
+        $model = AssetModel::factory()->create();
+        $expected = [$this->arrivalAsset($model, 'arrival-serial-one')->id];
+
+        foreach (['New (Inventoried)', 'New (Provisioned)'] as $name) {
+            $asset = $this->arrivalAsset($model, 'arrival-'.md5($name));
+            $asset->update(['status_id' => $this->pendingLabel($name)->id]);
+            $expected[] = $asset->id;
+        }
+
+        foreach (['Damaged', 'Missing', 'Processing Return', 'Processing Donation', 'Processing Recycling', 'New (Ordered)'] as $name) {
+            $this->arrivalAsset($model, 'arrival-'.md5($name))->update(['status_id' => $this->pendingLabel($name)->id]);
+        }
+
+        $this->assertEqualsCanonicalizing(
+            $expected,
+            app(ArrivalAllocator::class)->unallocatedArrivals()->pluck('id')->all(),
+        );
+    }
+
+    public function test_a_received_line_counts_for_an_ordered_device_but_not_a_damaged_one()
+    {
+        $model = AssetModel::factory()->create();
+        $ordered = $this->arrivalAsset($model, 'arrival-serial-received');
+        $ordered->update(['status_id' => $this->pendingLabel('New (Ordered)')->id]);
+        $damaged = $this->arrivalAsset($model, 'arrival-serial-damaged');
+        $damaged->update(['status_id' => $this->pendingLabel('Damaged')->id]);
+
+        $order = Order::create(['order_number' => 'CDW777', 'status' => 'shipped']);
+        foreach ([$ordered, $damaged] as $asset) {
+            OrderItem::create(['order_id' => $order->id, 'item_type' => Asset::class, 'item_id' => $asset->id,
+                'quantity' => 1, 'unit_cost' => 1, 'received_at' => now()]);
+        }
+
+        $this->assertSame([$ordered->id], app(ArrivalAllocator::class)->unallocatedArrivals()->pluck('id')->all());
+    }
+
+    public function test_a_device_outside_the_queue_cannot_be_allocated_by_hand()
+    {
+        $model = AssetModel::factory()->create();
+        $storeOrder = StoreOrder::create(['user_id' => User::factory()->create()->id, 'status' => 'ordered']);
+        $waiting = $this->waitingAsset($model, $storeOrder->id);
+        $damaged = $this->arrivalAsset($model, 'arrival-serial-damaged');
+        $damaged->update(['status_id' => $this->pendingLabel('Damaged')->id]);
+
+        $this->actingAs(User::factory()->superuser()->create())
+            ->post(route('orders.allocate'), ['arrival_id' => $damaged->id, 'waiting_id' => $waiting->id])
+            ->assertSessionHas('error', trans('admin/orders/general.allocate_not_arrival'));
+
+        $this->assertNull($waiting->fresh()->serial);
+        $this->assertNotNull(Asset::find($damaged->id));
     }
 }

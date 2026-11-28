@@ -5,12 +5,14 @@ namespace Tests\Feature\Orders;
 use App\Models\Asset;
 use App\Models\AssetModel;
 use App\Models\Order;
+use App\Models\OrderInvoice;
 use App\Models\OrderItem;
 use App\Models\PurchaseOrder;
 use App\Models\Statuslabel;
 use App\Models\StoreOrder;
 use App\Models\StoreOrderItem;
 use App\Models\User;
+use App\Services\OrdersBoard;
 use Tests\TestCase;
 
 /**
@@ -122,7 +124,7 @@ class OrdersBoardTest extends TestCase
 
     public function test_arrivals_waiting_for_a_request_are_on_the_allocate_column()
     {
-        $pending = Statuslabel::factory()->create(['name' => 'Arrived', 'pending' => 1, 'archived' => 0, 'deployable' => 0]);
+        $pending = Statuslabel::factory()->create(['name' => 'New (Arrived)', 'pending' => 1, 'archived' => 0, 'deployable' => 0]);
         $order = $this->order('received');
         $arrival = Asset::factory()->create([
             'model_id' => AssetModel::factory()->create()->id,
@@ -183,5 +185,34 @@ class OrdersBoardTest extends TestCase
             ->assertOk()
             ->assertSee('id="eta-bulk-'.$ordered->id.'"', false)
             ->assertDontSee('id="eta-bulk-'.$ordered->id.'" checked', false);
+    }
+
+    public function test_financial_adjustments_stay_off_the_board()
+    {
+        $invoice = fn (Order $order, string $type) => OrderInvoice::create([
+            'order_id' => $order->id,
+            'invoice_number' => 'INV-'.$order->id.'-'.$type,
+            'invoice_date' => '2026-05-01',
+            'subtotal' => 100,
+            'invoice_type' => $type,
+        ]);
+
+        foreach (['buyout', 'credit', 'termination'] as $type) {
+            $invoice($this->order('ordered'), $type);
+        }
+
+        // No lines yet, lines beside a credit, and a goods invoice beside
+        // a credit are all still shipments.
+        $bare = $this->order('ordered');
+        $withLine = $this->order('ordered', [false]);
+        $invoice($withLine, 'credit');
+        $mixed = $this->order('ordered');
+        $invoice($mixed, 'credit');
+        $invoice($mixed, 'regular');
+
+        $this->assertEqualsCanonicalizing(
+            [$bare->id, $withLine->id, $mixed->id],
+            OrdersBoard::build()['ordered']->pluck('id')->all(),
+        );
     }
 }

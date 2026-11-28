@@ -149,11 +149,16 @@ class OrdersController extends Controller
             'waiting_id' => 'required|integer|exists:assets,id',
         ]);
 
+        $allocator = app(ArrivalAllocator::class);
+        $arrival = Asset::findOrFail($validated['arrival_id']);
+
+        if (! $allocator->isUnallocatedArrival($arrival)) {
+            return redirect()->back(fallback: route('orders.unmatched'))
+                ->with('error', trans('admin/orders/general.allocate_not_arrival'));
+        }
+
         try {
-            $result = app(ArrivalAllocator::class)->allocate(
-                Asset::findOrFail($validated['arrival_id']),
-                Asset::findOrFail($validated['waiting_id']),
-            );
+            $result = $allocator->allocate($arrival, Asset::findOrFail($validated['waiting_id']));
         } catch (\InvalidArgumentException $e) {
             return redirect()->back(fallback: route('orders.unmatched'))->with('error', $e->getMessage());
         }
