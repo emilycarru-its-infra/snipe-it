@@ -167,7 +167,7 @@ class OkayToPay
         if ($flow->forPurchases()) {
             return $flow->mode() !== 'off'
                 && ! $invoice->isAdjustment()
-                && AccountsPayableState::of($invoice) !== AccountsPayableState::Settled;
+                && AccountsPayableState::of($invoice)->canStillSend();
         }
 
         // Another lessor's lease is not ours to sign off to this one. A
@@ -185,6 +185,32 @@ class OkayToPay
         return ! $invoice->isAdjustment()
             && filled($order->lease_schedule)
             && in_array($order->funding_account, Preferences::get('leasing.okp_funding_accounts'), true);
+    }
+
+    /**
+     * Whether approving this invoice by hand must pass the same checks as
+     * sending it. For a purchase this is not whether it can still be sent:
+     * one that never can, such as one already scheduled for payment, needs
+     * the checks just as much. One with no date cannot be shown to be from
+     * before the cutoff, so it does too.
+     */
+    public function guardsApproval(OrderInvoice $invoice): bool
+    {
+        return $invoice->okp_status !== null
+            || $this->inPurchaseScope($invoice)
+            || $this->applies($invoice);
+    }
+
+    /** A purchase that its own settings cover, whatever has happened to it. */
+    public function inPurchaseScope(OrderInvoice $invoice): bool
+    {
+        $flow = OkayToPayFlow::for($invoice);
+        $from = $flow->forPurchases() ? (string) $flow->setting('invoices_from') : '';
+
+        return $from !== ''
+            && $flow->mode() !== 'off'
+            && ! $invoice->isAdjustment()
+            && ! $invoice->invoice_date?->lt(Carbon::parse($from)->startOfDay());
     }
 
     /**
@@ -344,11 +370,11 @@ class OkayToPay
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_no_recipient');
         }
 
-        if (AccountsPayableState::of($invoice) === AccountsPayableState::Unsettled) {
-            $reasons[] = trans('admin/purchase-orders/general.okp_reason_ap_unsettled');
+        if ($reason = AccountsPayableState::of($invoice)->reason()) {
+            $reasons[] = $reason;
         }
 
-        $reasons = array_merge($reasons, $this->purchaseOrderMismatches($invoice));
+        $reasons = array_merge($reasons, $this->unknownPurchaseValues($invoice), $this->purchaseOrderMismatches($invoice));
 
         $key = OkayToPayHistory::identityKey($invoice->order?->supplier_id, $invoice->invoice_number);
         if ($key && OkayToPayDelivery::where('invoice_key', $key)->where('invoice_id', '!=', $invoice->id)->exists()) {
@@ -356,6 +382,24 @@ class OkayToPay
         }
 
         return $reasons;
+    }
+
+    /**
+     * Anything that is not a value known to be fine. Checking only for bad
+     * ones would let through a value nobody has thought of.
+     *
+     * @return array<int, string>
+     */
+    private function unknownPurchaseValues(OrderInvoice $invoice): array
+    {
+        return array_map(fn ($key) => trans('admin/purchase-orders/general.'.$key), array_keys(array_filter([
+            'okp_reason_unknown_order_status' => ! in_array($invoice->order?->status, Order::STATUSES, true),
+            // New rows get "regular" and the vendor feed sends "standard".
+            'okp_reason_unknown_invoice_type' => ! in_array($invoice->invoice_type, ['regular', 'standard'], true),
+            'okp_reason_unknown_approval_status' => ! in_array($invoice->approval_status ?? 'pending', OrderInvoice::APPROVAL_STATUSES, true),
+            'okp_reason_no_invoice_date' => $invoice->invoice_date === null,
+            'okp_reason_purchase_account_unclear' => OkayToPayFlow::payerOf($invoice->order) !== OkayToPayFlow::PURCHASE,
+        ])));
     }
 
     /**
@@ -375,8 +419,8 @@ class OkayToPay
         $reasons = [];
         $number = ['po' => $purchaseOrder->po_number];
 
-        if ($purchaseOrder->status === 'cancelled') {
-            $reasons[] = trans('admin/purchase-orders/general.okp_reason_po_cancelled', $number);
+        if (! in_array($purchaseOrder->status, ['open', 'amended'], true)) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_po_not_in_force', $number);
         }
 
         if (! $purchaseOrder->supplier_id || (int) $purchaseOrder->supplier_id !== (int) $invoice->order?->supplier_id) {
@@ -390,12 +434,17 @@ class OkayToPay
         return $reasons;
     }
 
-    /** A leased device is the lessor's to pay for, whatever its order says. */
+    /**
+     * A leased device is the lessor's to pay for, whatever its order says, and
+     * one with no status cannot be shown to be in use.
+     */
     private function purchaseAssetMismatch(Asset $asset): ?string
     {
-        return $asset->lessor_id || filled($asset->lease_contract_id)
-            ? trans('admin/purchase-orders/general.okp_reason_purchase_leased_asset', ['tag' => $asset->asset_tag])
-            : null;
+        return match (true) {
+            $asset->lessor_id || filled($asset->lease_contract_id) => trans('admin/purchase-orders/general.okp_reason_purchase_leased_asset', ['tag' => $asset->asset_tag]),
+            ! $asset->status => trans('admin/purchase-orders/general.okp_reason_asset_no_status', ['tag' => $asset->asset_tag]),
+            default => null,
+        };
     }
 
     /**
