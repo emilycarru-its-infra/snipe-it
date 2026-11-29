@@ -54,7 +54,7 @@ class InventoryReconciliationTest extends TestCase
         $stage->save();
 
         return DeploymentItem::create([
-            'wave_id' => DeploymentWave::create(['name' => 'Intake', 'fiscal_year' => 'FY2026-27'])->id,
+            'wave_id' => DeploymentWave::firstOrCreate(['name' => 'Intake'], ['fiscal_year' => 'FY2026-27'])->id,
             'asset_id' => $asset->id,
             'stage_id' => $stage->id,
         ]);
@@ -418,5 +418,130 @@ class InventoryReconciliationTest extends TestCase
         $this->actingAsForApi($deploymentsOnly)->getJson(route('api.deployments.storage.index'))->assertForbidden();
         $this->putJson(route('api.deployments.storage.config'), ['rooms' => []])->assertForbidden();
         $this->assertEquals(20, $this->room->fresh()->storage_capacity);
+    }
+
+    private function pendingStatus(string $name): Statuslabel
+    {
+        return Statuslabel::factory()->create(['name' => $name, 'pending' => 1, 'deployable' => 0, 'archived' => 0]);
+    }
+
+    public function test_missing_finishes_the_check_and_clears_the_location()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $missing = $this->pendingStatus('Missing');
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'location', $this->room->id, $this->room->id)->assertOk();
+
+        $this->confirm($check, 'status', $missing->id, $this->active->id)->assertOk()->assertJson(['done' => true]);
+
+        $asset->refresh();
+        $this->assertNull($asset->rtd_location_id);
+        $this->assertNull($asset->location_id);
+        $this->assertEquals($missing->id, $asset->status_id);
+        $this->assertNull($check->fresh()->location_confirmed_at);
+        $meta = Actionlog::where('item_type', Asset::class)->where('item_id', $asset->id)
+            ->where('log_meta', 'like', '%rtd_location_id%')->latest('id')->value('log_meta');
+        $this->assertEquals($this->room->id, json_decode($meta, true)['rtd_location_id']['old']);
+
+        // Found again later: the finished check still has no location.
+        Asset::whereKey($asset->id)->update(['rtd_location_id' => $this->room->id]);
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.checks.index', ['state' => 'done']))
+            ->assertJsonPath('payload.rows.0.location.id', null)
+            ->assertJsonPath('payload.rows.0.status.name', 'Missing');
+    }
+
+    public function test_a_missing_staged_device_leaves_storage()
+    {
+        $missing = $this->pendingStatus('Missing');
+        $asset = $this->shelfAsset('STAGED-1');
+        $item = $this->stagedItem($asset);
+        $item->wave->update(['storage_location_id' => $this->room->id]);
+        $item->update(['storage_location_id' => $this->room->id]);
+        $this->startRound();
+
+        $this->confirm(InventoryCheck::firstOrFail(), 'status', $missing->id, $this->active->id)
+            ->assertOk()->assertJson(['done' => true]);
+
+        $this->assertNull($item->fresh()->storage_location_id);
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.storage.index'))
+            ->assertJsonPath('payload.staged_total', 0)
+            ->assertJsonPath('payload.shelf_total', 0);
+    }
+
+    public function test_a_checked_out_device_cannot_be_marked_missing()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $missing = $this->pendingStatus('Missing');
+        $this->startRound();
+        Asset::whereKey($asset->id)->update(['assigned_to' => $this->admin->id, 'assigned_type' => User::class]);
+
+        $this->confirm(InventoryCheck::firstOrFail(), 'status', $missing->id, $this->active->id)->assertStatus(422);
+
+        $this->assertEquals($this->active->id, $asset->fresh()->status_id);
+        $this->assertEquals($this->room->id, $asset->fresh()->rtd_location_id);
+    }
+
+    public function test_every_unallocated_arrival_is_in_storage_once()
+    {
+        $arrived = $this->pendingStatus('New (Arrived)');
+        $loose = $this->shelfAsset('ARRIVAL-LOOSE');
+        $staged = $this->shelfAsset('ARRIVAL-STAGED');
+        $notStaged = $this->shelfAsset('ARRIVAL-WAVE');
+        $damaged = $this->shelfAsset('DAMAGED-1');
+        Asset::whereIn('id', [$loose->id, $staged->id, $notStaged->id])
+            ->update(['status_id' => $arrived->id, 'order_number' => null]);
+        Asset::whereKey($damaged->id)->update(['status_id' => $this->pendingStatus('Damaged')->id]);
+        $this->stagedItem($staged);
+        $planned = DeploymentStage::firstOrCreate(['slug' => 'planned'], ['name' => 'Planned']);
+        $planned->is_on_hand = false;
+        $planned->save();
+        $this->stagedItem($notStaged)->update(['stage_id' => $planned->id]);
+
+        $this->startRound();
+        $this->assertEqualsCanonicalizing(
+            [$loose->id, $staged->id, $notStaged->id],
+            InventoryCheck::pluck('asset_id')->all(),
+        );
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.storage.index'))
+            ->assertJsonPath('payload.staged_total', 1)
+            ->assertJsonPath('payload.shelf_total', 2);
+    }
+
+    public function test_locations_show_their_room_code_and_keep_the_full_name()
+    {
+        foreach (['X1120 - Storage' => 'X1120', 'X3105b' => 'X3105', 'Annex' => 'Annex'] as $name => $label) {
+            $this->room->update(['name' => $name]);
+            $asset = $this->shelfAsset('SHELF-'.$label);
+            $this->startRound('Round '.$label);
+
+            $this->actingAs($this->admin, 'web')
+                ->get(route('deployments.storage.reconciliation', ['check_round' => 'Round '.$label]))
+                ->assertOk()
+                ->assertSee('title="'.$name.'">'.$label.'</span>', false);
+
+            $asset->delete();
+            InventoryCheck::query()->delete();
+        }
+    }
+
+    public function test_every_confirmation_records_who_made_it()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'location', $this->room->id, $this->room->id)->assertOk();
+        $other = User::factory()->superuser()->create();
+        $this->actingAs($other, 'web')->postJson(route('deployments.checks.confirm', $check), [
+            'field' => 'status', 'value' => $this->active->id, 'expected' => $this->active->id,
+        ])->assertOk();
+
+        $check->refresh();
+        $this->assertEquals($this->admin->id, $check->location_confirmed_by);
+        $this->assertEquals($other->id, $check->status_confirmed_by);
+        $this->assertEquals($other->id, $check->completed_by);
+        $logged = Actionlog::where('item_type', Asset::class)->where('item_id', $asset->id)
+            ->where('note', 'like', 'Inventory reconciliation%')->orderBy('id')->pluck('created_by')->all();
+        $this->assertEquals([$this->admin->id, $other->id], $logged);
     }
 }

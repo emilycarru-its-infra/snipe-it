@@ -7,7 +7,9 @@ use App\Models\Asset;
 use App\Models\DeploymentItem;
 use App\Models\DeploymentWave;
 use App\Models\Location;
+use App\Services\ArrivalAllocator;
 use App\Services\AssetChangeNotifier;
+use App\Services\Settings\Preferences;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -31,9 +33,12 @@ class StorageInventory
     }
 
     /**
-     * The shelf itself: deployable-status devices checked out to nobody and
-     * nothing. A device a wave is still moving is not shelf stock — it is
-     * either staged or not physically here at all.
+     * The shelf itself: devices checked out to nobody and nothing, either in
+     * a deployable status or an arrival not allocated to anyone. A deployable
+     * device a wave is still moving is not shelf stock — it is either staged
+     * or not physically here at all. An arrival is here whatever its wave
+     * says, so only one already staged is left out. Missing devices are
+     * never in storage.
      *
      * @return Collection<int, Asset>
      */
@@ -49,11 +54,18 @@ class StorageInventory
                 ->pluck('replaces_asset_id'))
             ->unique()
             ->all();
+        $arrivals = app(ArrivalAllocator::class)->unallocatedArrivals()->pluck('id')
+            ->diff(DeploymentItem::query()->inStorage()->whereNotNull('asset_id')->pluck('asset_id'))
+            ->all();
 
         return Asset::query()
             ->whereNull('assigned_to')
-            ->whereHas('status', fn ($q) => $q->where('deployable', 1))
-            ->when($transiting !== [], fn ($q) => $q->whereNotIn('id', $transiting))
+            ->whereNotIn('status_id', Preferences::statusIds('status.missing'))
+            ->where(fn ($q) => $q
+                ->where(fn ($q) => $q
+                    ->whereHas('status', fn ($q) => $q->where('deployable', 1))
+                    ->whereNotIn('id', $transiting))
+                ->orWhereIn('id', $arrivals))
             ->with(['model', 'location', 'defaultLoc'])
             ->orderBy('asset_tag')
             ->get();

@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Traits\Loggable;
 use App\Models\Traits\Searchable;
+use App\Services\Settings\Preferences;
 use Watson\Validating\ValidatingTrait;
 
 /**
@@ -134,7 +135,8 @@ class DeploymentItem extends SnipeModel
      * deleted one leaves a row whose device column falls back to a model name,
      * which reads as a device awaiting intake and is nothing at all. And it
      * cannot be checked out to somebody, because a device in a person's hands
-     * left the room whether or not anyone stamped the item deployed.
+     * left the room whether or not anyone stamped the item deployed. Nor can
+     * it be missing: nobody knows where that one is.
      *
      * An item with no stage at all is out too: elsewhere a missing stage reads
      * as "not finished yet", but a shelf is a physical claim and nothing about
@@ -147,7 +149,9 @@ class DeploymentItem extends SnipeModel
         return $query
             ->whereNull('deployed_at')
             ->whereHas('stage', fn ($s) => $s->where('is_terminal', false)->where('is_on_hand', true))
-            ->where(fn ($q) => $q->whereNull('asset_id')->orWhereHas('asset', fn ($a) => $a->whereNull('assigned_to')));
+            ->where(fn ($q) => $q->whereNull('asset_id')->orWhereHas('asset', fn ($a) => $a
+                ->whereNull('assigned_to')
+                ->whereNotIn('status_id', Preferences::statusIds('status.missing'))));
     }
 
     /**
