@@ -63,6 +63,10 @@ return [
             'label' => 'Stuck in processing',
             'help' => 'Statuses the dashboard counts as stuck when a device has not changed for the "stuck in processing after" days. By default every status named "Processing …".',
         ],
+        'status.missing' => [
+            'label' => 'Missing devices',
+            'help' => 'Devices nobody can find. They have no location and are left out of storage. Choosing one of these statuses during a reconciliation finishes the check.',
+        ],
         'status.attention' => [
             'label' => 'Needs attention',
             'help' => 'Statuses the dashboard counts in its damaged/missing tile.',

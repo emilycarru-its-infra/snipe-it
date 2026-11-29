@@ -10,13 +10,13 @@
 @endphp
 <tr data-check-id="{{ $check->id }}">
     <td>{{ trans('admin/deployments/general.recon_kind_'.$check->kind) }}</td>
+    <td class="rc-clip" title="{{ $name }}">{{ $name }}</td>
+    <td class="rc-clip" title="{{ $model }}">{{ $model }}</td>
     <td>
         @if ($asset)
             <a class="js-lightbox" href="{{ route('hardware.show', $asset->id) }}">{{ $asset->asset_tag }}</a>
         @endif
     </td>
-    <td class="rc-clip" title="{{ $name }}">{{ $name }}</td>
-    <td class="rc-clip" title="{{ $model }}">{{ $model }}</td>
     <td>{{ $check->serial ?: $asset?->serial }}</td>
     @if ($isDisplay)
         <td colspan="2">
@@ -24,6 +24,11 @@
                 @if ($check->isDone())
                     <span class="rc-clip" title="{{ $check->notes }}">{{ $check->notes }}</span>
                 @elseif ($row['held']->isNotEmpty())
+                    @can('deployments.edit')
+                        <button type="button" class="btn btn-xs btn-default rc-same"
+                                data-url="{{ route('deployments.checks.same', $check) }}">{{ trans('admin/deployments/general.recon_same') }}</button>
+                        <button type="button" class="btn btn-xs btn-default rc-different" @disabled(! $row['held']->first()->assigned_to)>{{ trans('admin/deployments/general.recon_different') }}</button>
+                    @endcan
                     <select class="form-control input-sm rc-held" aria-label="{{ trans('admin/deployments/general.recon_held') }}">
                         @foreach ($row['held'] as $held)
                             <option value="{{ $held->id }}"
@@ -31,11 +36,6 @@
                                     data-checkin="{{ $held->assigned_to ? route('hardware.checkin.create', $held->id) : '' }}">{{ $held->asset_tag }} ({{ $held->serial ?: trans('admin/deployments/general.recon_none') }})</option>
                         @endforeach
                     </select>
-                    @can('deployments.edit')
-                        <button type="button" class="btn btn-xs btn-default rc-same"
-                                data-url="{{ route('deployments.checks.same', $check) }}">{{ trans('admin/deployments/general.recon_same') }}</button>
-                        <button type="button" class="btn btn-xs btn-default rc-different" @disabled(! $row['held']->first()->assigned_to)>{{ trans('admin/deployments/general.recon_different') }}</button>
-                    @endcan
                 @else
                     <span class="rc-clip">{{ $details['reason'] ?? '' }}</span>
                 @endif
@@ -45,22 +45,27 @@
         @foreach ($row['fields'] as $field => $value)
             <td>
                 <div class="rc-line">
-                    <span class="rc-clip" title="{{ $value['name'] }}">{{ $value['name'] ?: trans('admin/deployments/general.recon_none') }}</span>
-                    @if ($value['confirmed'])
-                        <span class="text-success" title="{{ trans('admin/deployments/general.recon_confirmed', ['name' => $value['by'], 'date' => $value['at']->format('Y-m-d')]) }}"><i class="fas fa-check" aria-hidden="true"></i> {{ $value['by'] }}</span>
-                    @elseif (! $check->isDone() && $asset && ! $asset->trashed())
-                        @can('deployments.edit')
-                            @if ($value['id'])
-                                <button type="button" class="btn btn-xs btn-success rc-post"
+                    {{-- Same width on every row, so the values line up. --}}
+                    <div class="rc-set">
+                        @if ($value['confirmed'])
+                            <span class="rc-clip text-success" title="{{ trans('admin/deployments/general.recon_confirmed', ['name' => $value['by'], 'date' => $value['at']->format('Y-m-d')]) }}"><i class="fas fa-check" aria-hidden="true"></i> {{ $value['by'] }}</span>
+                        @elseif (! $check->isDone() && $asset && ! $asset->trashed())
+                            @can('deployments.edit')
+                                @if ($value['id'])
+                                    <button type="button" class="btn btn-xs btn-success rc-post"
+                                            data-url="{{ route('deployments.checks.confirm', $check) }}"
+                                            data-body="{{ json_encode(['field' => $field, 'value' => $value['id'], 'expected' => $value['id']]) }}">{{ trans('admin/deployments/general.recon_confirm') }}</button>
+                                @else
+                                    <span class="btn btn-xs btn-success rc-blank" aria-hidden="true">{{ trans('admin/deployments/general.recon_confirm') }}</span>
+                                @endif
+                                <button type="button" class="btn btn-xs btn-default rc-change"
                                         data-url="{{ route('deployments.checks.confirm', $check) }}"
-                                        data-body="{{ json_encode(['field' => $field, 'value' => $value['id'], 'expected' => $value['id']]) }}">{{ trans('admin/deployments/general.recon_confirm') }}</button>
-                            @endif
-                            <button type="button" class="btn btn-xs btn-default rc-change"
-                                    data-url="{{ route('deployments.checks.confirm', $check) }}"
-                                    data-field="{{ $field }}" data-expected="{{ $value['id'] }}"
-                                    data-device="{{ $asset->asset_tag }}">{{ trans('admin/deployments/general.recon_change') }}</button>
-                        @endcan
-                    @endif
+                                        data-field="{{ $field }}" data-expected="{{ $value['id'] }}"
+                                        data-device="{{ $asset->asset_tag }}">{{ trans('admin/deployments/general.recon_change') }}</button>
+                            @endcan
+                        @endif
+                    </div>
+                    <span class="rc-clip" title="{{ $value['name'] }}">{{ $value['label'] ?: trans('admin/deployments/general.recon_none') }}</span>
                 </div>
             </td>
         @endforeach

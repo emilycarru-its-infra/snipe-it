@@ -13,6 +13,8 @@
 <style>
     .rc-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
     .rc-line { display: flex; align-items: center; gap: 6px; }
+    .rc-set { display: flex; align-items: center; gap: 6px; flex: 0 0 128px; width: 128px; }
+    .rc-blank { visibility: hidden; }
     .rc-line .rc-held { width: auto; max-width: 280px; height: 26px; padding: 2px 6px; }
     #reconciliation th, #reconciliation td { vertical-align: middle; white-space: nowrap; }
     #reconciliation .rc-clip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
@@ -70,9 +72,9 @@
                     <thead>
                         <tr>
                             <th>{{ trans('admin/deployments/general.recon_type') }}</th>
-                            <th>{{ trans('general.asset_tag') }}</th>
                             <th>{{ trans('general.name') }}</th>
                             <th>{{ trans('admin/deployments/general.model') }}</th>
+                            <th>{{ trans('general.asset_tag') }}</th>
                             <th>{{ trans('admin/hardware/form.serial') }}</th>
                             <th>{{ trans('general.location') }}</th>
                             <th>{{ trans('general.status') }}</th>

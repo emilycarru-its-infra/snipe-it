@@ -8,6 +8,7 @@ use App\Models\InventoryCheck;
 use App\Models\Location;
 use App\Models\Statuslabel;
 use App\Models\User;
+use App\Services\Settings\Preferences;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
@@ -18,7 +19,8 @@ use InvalidArgumentException;
  * A round lists every device the storage page shows when it starts. A
  * storage check is done only when both its location and its status have been
  * reviewed in person and match the record. A value that changes before the
- * other half is confirmed has to be looked at again.
+ * other half is confirmed has to be looked at again. A missing device has no
+ * location, so its status alone finishes it and its location is cleared.
  *
  * Display checks come from the display sync, which reports monitors only a
  * look at the desk can identify. Either answer ends with an asset carrying
@@ -134,10 +136,12 @@ class InventoryReconciliation
             // A finished check keeps what was confirmed; an open one is
             // only confirmed while the record still agrees.
             $confirmed = $recorded !== null && ($check->isDone() || $recorded === $id);
-            $shown = $confirmed ? $recorded : $id;
+            $shown = $confirmed || $check->isDone() ? $recorded : $id;
+            $name = $field === 'location' ? $locations->get($shown) : $statuses->get($shown);
             $row['fields'][$field] = [
                 'id' => $shown,
-                'name' => $field === 'location' ? $locations->get($shown) : $statuses->get($shown),
+                'name' => $name,
+                'label' => $field === 'location' ? $this->roomCode($name) : $name,
                 'confirmed' => $confirmed,
                 'by' => $confirmed ? $check->{$field.'Confirmer'}?->display_name : null,
                 'at' => $confirmed ? $check->{$field.'_confirmed_at'} : null,
@@ -145,6 +149,12 @@ class InventoryReconciliation
         }
 
         return $row;
+    }
+
+    /** "B1120 - Storage" is "B1120". A name with no room code stays whole. */
+    private function roomCode(?string $name): ?string
+    {
+        return preg_match('/^[A-Z]\d{4}/', (string) $name, $code) ? $code[0] : $name;
     }
 
     /**
@@ -198,7 +208,9 @@ class InventoryReconciliation
                 throw new InvalidArgumentException(trans('admin/deployments/general.recon_stale'));
             }
 
-            if ($value !== $current) {
+            if ($field === 'status' && $this->isMissing($value)) {
+                $this->markMissing($asset, $value, $user);
+            } elseif ($value !== $current) {
                 $field === 'location'
                     ? $this->correctLocation($asset, $staged, $value)
                     : $this->correctStatus($asset, $value, $user);
@@ -256,7 +268,33 @@ class InventoryReconciliation
         }
     }
 
-    /** Done is both halves confirmed and still matching the record. */
+    private function isMissing(int $statusId): bool
+    {
+        return in_array($statusId, Preferences::statusIds('status.missing'), true);
+    }
+
+    /**
+     * Nobody can find it, so it has no location: its own, and any staging
+     * room. Saved together with the status, so the asset's history keeps
+     * the location it had.
+     */
+    private function markMissing(Asset $asset, int $statusId, User $user): void
+    {
+        if ($asset->assigned_to) {
+            throw new InvalidArgumentException(trans('admin/deployments/general.recon_missing_assigned'));
+        }
+
+        $asset->rtd_location_id = null;
+        $asset->location_id = null;
+        $this->correctStatus($asset, $statusId, $user);
+
+        DeploymentItem::query()
+            ->where('asset_id', $asset->id)
+            ->whereNull('deployed_at')
+            ->update(['storage_location_id' => null]);
+    }
+
+    /** Done is both halves confirmed and still matching the record, or missing. */
     private function settle(InventoryCheck $check, Asset $asset, User $user): void
     {
         $current = [
@@ -270,7 +308,8 @@ class InventoryReconciliation
             }
         }
 
-        if ($check->location_confirmed_at && $check->status_confirmed_at) {
+        $missing = $this->isMissing($current['status']);
+        if ($check->status_confirmed_at && ($check->location_confirmed_at || $missing)) {
             $check->fill(['completed_at' => now(), 'completed_by' => $user->id]);
         }
     }

@@ -96,6 +96,7 @@ class Preferences
             'status.decommission_lane' => ['group' => 'status', 'type' => 'status_labels', 'default' => [], 'resolve' => $prefixed('Processing%')],
             'status.stuck_processing' => ['group' => 'status', 'type' => 'status_labels', 'default' => [], 'resolve' => $prefixed('processing %')],
             'status.attention' => ['group' => 'status', 'type' => 'status_labels', 'default' => ['Damaged', 'Missing']],
+            'status.missing' => ['group' => 'status', 'type' => 'status_labels', 'default' => ['Missing']],
             // The first name is the status a pre-created asset is put on, created if absent.
             'status.store_journey.ordered' => ['group' => 'status', 'type' => 'status_labels', 'default' => [StoreOrderAssetProvisioner::ORDERED_STATUS], 'rules' => ['min:1']],
             'status.store_journey.arrived' => ['group' => 'status', 'type' => 'status_labels', 'default' => ['New (Arrived)']],
