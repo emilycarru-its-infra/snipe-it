@@ -13,6 +13,7 @@ use App\Models\Supplier;
 use App\Models\SupplierAccount;
 use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
+use Closure;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -31,7 +32,52 @@ final class OkayToPayFlow
 
     public const PURCHASE = 'procurement.okay_to_pay_purchase';
 
+    /** @var array<string, mixed>|null what has been read so far, inside readingOnce() only */
+    private static ?array $read = null;
+
     private function __construct(public readonly string $key, private readonly string $config) {}
+
+    /**
+     * Run one set of checks without reading the same settings and links for
+     * each. Only for code that changes nothing. It is all forgotten at the
+     * end, so the next set of checks reads everything afresh.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $checks
+     * @return T
+     */
+    public static function readingOnce(Closure $checks): mixed
+    {
+        if (self::$read !== null) {
+            return $checks();
+        }
+
+        self::$read = [];
+        try {
+            return $checks();
+        } finally {
+            self::$read = null;
+        }
+    }
+
+    /**
+     * @template T
+     *
+     * @param  Closure(): T  $read
+     * @return T
+     */
+    private static function once(string $what, Closure $read): mixed
+    {
+        if (self::$read === null) {
+            return $read();
+        }
+        if (! array_key_exists($what, self::$read)) {
+            self::$read[$what] = $read();
+        }
+
+        return self::$read[$what];
+    }
 
     public static function lease(): self
     {
@@ -200,6 +246,12 @@ final class OkayToPayFlow
      */
     public static function records(OrderInvoice $invoice): Collection
     {
+        return self::once("records:{$invoice->getKey()}:{$invoice->order_id}:{$invoice->invoice_number}", fn () => self::findRecords($invoice));
+    }
+
+    /** @return Collection<int, OkayToPayFlowRecord> */
+    private static function findRecords(OrderInvoice $invoice): Collection
+    {
         [$ids, $key] = self::identityOf($invoice);
 
         return OkayToPayFlowRecord::query()
@@ -226,6 +278,12 @@ final class OkayToPayFlow
      * @return array{array<int, int>, array<int, string>} row ids, then keys
      */
     private static function linked(OrderInvoice $invoice): array
+    {
+        return self::once("linked:{$invoice->getKey()}:{$invoice->order_id}:{$invoice->invoice_number}", fn () => self::findLinked($invoice));
+    }
+
+    /** @return array{array<int, int>, array<int, string>} */
+    private static function findLinked(OrderInvoice $invoice): array
     {
         [$ids, $key] = self::identityOf($invoice);
         $keys = array_filter([$key]);
@@ -279,6 +337,12 @@ final class OkayToPayFlow
      * @return array{array<int, int>, ?string}
      */
     public static function identityOf(OrderInvoice $invoice): array
+    {
+        return self::once("identity:{$invoice->getKey()}:{$invoice->order_id}:{$invoice->invoice_number}", fn () => self::findIdentity($invoice));
+    }
+
+    /** @return array{array<int, int>, ?string} */
+    private static function findIdentity(OrderInvoice $invoice): array
     {
         $supplierId = Order::withTrashed()->whereKey($invoice->order_id)->value('supplier_id');
         $key = OkayToPayHistory::identityKey($supplierId, $invoice->invoice_number);
@@ -354,7 +418,7 @@ final class OkayToPayFlow
     /** What an admin saved in Settings → Emails, else the deployment default. */
     public function setting(string $name): mixed
     {
-        return EmailTemplate::optionFor($this->key, $name, config($this->config.$name));
+        return self::once("setting:$this->key:$name", fn () => EmailTemplate::optionFor($this->key, $name, config($this->config.$name)));
     }
 
     /**

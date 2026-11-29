@@ -15,6 +15,7 @@ use App\Models\Setting;
 use App\Models\Supplier;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -67,6 +68,13 @@ class OkayToPayAcceptance
         return hash('sha256', json_encode($this->snapshot($invoice), JSON_THROW_ON_ERROR));
     }
 
+    /** For saying so once, up front. lockFacts() is what enforces it. */
+    public static function claimLockExists(): bool
+    {
+        return Schema::hasTable('okay_to_pay_locks')
+            && DB::table('okay_to_pay_locks')->where('name', 'claims')->exists();
+    }
+
     public function lockFacts(OrderInvoice $invoice): void
     {
         $order = Order::whereKey($invoice->order_id)->lockForUpdate()->first();
@@ -79,7 +87,7 @@ class OkayToPayAcceptance
         // locking by what each has now would let both be claimed at once. One
         // lock for all has no order to get wrong. It must be there to take.
         if (! DB::table('okay_to_pay_locks')->where('name', 'claims')->lockForUpdate()->first()) {
-            throw new \RuntimeException('The OK to pay claim lock is missing. Run the migrations.');
+            throw new ClaimLockMissing;
         }
         Supplier::whereKey($order?->supplier_id)->lockForUpdate()->first();
         // A lease is on a schedule, and a purchase never is.

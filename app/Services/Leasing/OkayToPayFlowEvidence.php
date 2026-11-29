@@ -8,8 +8,10 @@ use App\Models\OkayToPayDelivery;
 use App\Models\OkayToPayFlowRecord;
 use App\Models\OkayToPayLegacySettlement;
 use App\Models\OrderInvoice;
+use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Works out who was told about invoices handled by a build that did not
@@ -63,6 +65,29 @@ class OkayToPayFlowEvidence
             ->each(fn ($id) => $this->completeUnsent((int) $id));
     }
 
+    /**
+     * Saved data nobody can make sense of proves nothing, so it is unknown and
+     * the rest carry on. A database error is not that, and is not hidden.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $proof
+     * @param  T  $unknown
+     * @return T
+     */
+    private function orUnknown(string $what, Closure $proof, mixed $unknown): mixed
+    {
+        try {
+            return $proof();
+        } catch (\PDOException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            Log::error("OK to pay: could not tell who $what was for, so it is unknown: ".$e->getMessage(), ['exception' => $e]);
+
+            return $unknown;
+        }
+    }
+
     /** @return Builder<OrderInvoice> */
     private static function handledRows(): Builder
     {
@@ -74,7 +99,7 @@ class OkayToPayFlowEvidence
     /** Judged once, so a later change to a lessor or prefix cannot alter it. */
     private function settleClaim(OkayToPayDelivery $claim): void
     {
-        [$flow, $lessorId] = $this->payerOfClaim($claim);
+        [$flow, $lessorId] = $this->orUnknown("claim {$claim->id}", fn () => $this->payerOfClaim($claim), [OkayToPayFlow::LEASE, 0]);
 
         DB::transaction(function () use ($claim, $flow, $lessorId) {
             $judged = DB::table('okay_to_pay_deliveries')->where('id', $claim->id)->whereNull('flow')
@@ -96,7 +121,8 @@ class OkayToPayFlowEvidence
     private function coverRow(OrderInvoice $invoice): void
     {
         if (! OkayToPayFlowRecord::where('invoice_id', $invoice->id)->exists()) {
-            OkayToPayFlow::add($invoice->id, OkayToPayFlow::identityOf($invoice)[1], OkayToPayFlow::LEASE, $this->lessorIfUnsent($invoice));
+            OkayToPayFlow::add($invoice->id, OkayToPayFlow::identityOf($invoice)[1], OkayToPayFlow::LEASE,
+                $this->orUnknown("invoice {$invoice->id}", fn () => $this->lessorIfUnsent($invoice), 0));
         }
     }
 

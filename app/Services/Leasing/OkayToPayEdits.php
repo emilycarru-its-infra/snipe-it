@@ -181,7 +181,8 @@ final class OkayToPayEdits
      */
     private static function firstTouched(array $stored): array
     {
-        $transaction = app('db.transactions')->callbackApplicableTransactions()->first();
+        $transaction = app('db.transactions')->callbackApplicableTransactions()
+            ->firstWhere('connection', DB::connection()->getName());
         if (! $transaction instanceof DatabaseTransactionRecord) {
             throw new \LogicException('OkayToPayEdits must run in a transaction.');
         }
