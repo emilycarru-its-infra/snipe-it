@@ -9,12 +9,9 @@ use App\Models\OrderInvoice;
 use App\Models\OrderItem;
 use App\Models\PurchaseOrder;
 use Closure;
-use Illuminate\Database\DatabaseTransactionRecord;
 use Illuminate\Database\Eloquent\Collection;
-use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use WeakMap;
 
 /**
  * What follows from editing an order, its invoices and lines, or their
@@ -23,9 +20,10 @@ use WeakMap;
  * - An invoice's old and new vendor and number are kept, so that it and
  *   whatever takes its old ones can be told apart from two invoices.
  * - An approval that has not been sent is taken back when a fact changes, if
- *   the purchase rules cover the invoice before or after. Otherwise it could
- *   be approved outside them, unchecked, and then edited in. The exception is
- *   in onlyFillsInAccount().
+ *   the purchase rules cover the invoice before or after, or it has no
+ *   account and could not be newly approved until it did. Otherwise it could
+ *   be approved outside them, unchecked, and then edited in, in any number
+ *   of steps.
  *
  * Only the approval is taken back. Records, claims, settlements and history
  * stay, so nothing that was blocked can be sent because of this.
@@ -46,14 +44,6 @@ final class OkayToPayEdits
         // deleted_at is what restoring one changes.
         PurchaseOrder::class => ['po_number', 'supplier_id', 'status', 'deleted_at'],
     ];
-
-    /**
-     * How each invoice was when its outermost open transaction first touched
-     * it, by that transaction. Forgotten when it ends, however it ends.
-     *
-     * @var WeakMap<DatabaseTransactionRecord, array<int, array{facts: array<string, mixed>, covered: bool}>>|null
-     */
-    private static ?WeakMap $first = null;
 
     /**
      * Save a model, with whatever follows from it or not at all.
@@ -113,12 +103,11 @@ final class OkayToPayEdits
         return DB::transaction(function () use ($orderIds, $change) {
             // Orders then invoices, in id order, as everywhere else.
             $before = self::stored($orderIds);
-            $first = self::firstTouched($before);
             $result = $change();
 
             foreach (self::stored($orderIds) as $id => $after) {
                 if (isset($before[$id])) {
-                    self::changed($before[$id], $after, $first[$id] ?? null);
+                    self::changed($before[$id], $after);
                 }
             }
 
@@ -156,6 +145,7 @@ final class OkayToPayEdits
         $orders = Order::withoutGlobalScopes()->whereIn('id', $orderIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
         $invoices = OrderInvoice::whereIn('order_id', $orderIds)->orderBy('id')->lockForUpdate()->get();
 
+        $okp = app(OkayToPay::class);
         $stored = [];
         foreach ($invoices as $invoice) {
             $order = $orders->get($invoice->order_id);
@@ -164,38 +154,11 @@ final class OkayToPayEdits
                 'invoice' => $invoice,
                 'key' => OkayToPayHistory::identityKey($order?->supplier_id, $invoice->invoice_number),
                 'facts' => self::canBeTakenBack($invoice) ? self::facts($invoice, $order) : null,
-                'covered' => app(OkayToPay::class)->coversPurchase($invoice),
+                'covered' => $okp->coversPurchase($invoice) || $okp->needsAccount($invoice),
             ];
         }
 
         return $stored;
-    }
-
-    /**
-     * The earliest facts this transaction has for each invoice's approval. A
-     * save inside it can look like a lone change when an earlier save in the
-     * same transaction made another.
-     *
-     * @param  array<int, array{invoice: OrderInvoice, key: ?string, facts: ?array<string, mixed>, covered: bool}>  $stored
-     * @return array<int, array{facts: array<string, mixed>, covered: bool}>
-     */
-    private static function firstTouched(array $stored): array
-    {
-        $transaction = app('db.transactions')->callbackApplicableTransactions()
-            ->firstWhere('connection', DB::connection()->getName());
-        if (! $transaction instanceof DatabaseTransactionRecord) {
-            throw new \LogicException('OkayToPayEdits must run in a transaction.');
-        }
-
-        self::$first ??= new WeakMap;
-        $first = self::$first[$transaction] ?? [];
-        foreach ($stored as $id => $invoice) {
-            if ($invoice['facts'] !== null) {
-                $first[$id] ??= ['facts' => $invoice['facts'], 'covered' => $invoice['covered']];
-            }
-        }
-
-        return self::$first[$transaction] = $first;
     }
 
     private static function canBeTakenBack(OrderInvoice $invoice): bool
@@ -227,7 +190,8 @@ final class OkayToPayEdits
         $lines = OrderItem::where('invoice_id', $invoice->id)->orderBy('id')->lockForUpdate()->get();
 
         return [
-            'account' => trim((string) $order?->funding_account),
+            // Exactly as the rules read it, except that any blank is the same.
+            'account' => blank($order?->funding_account) ? '' : $order->funding_account,
             'order' => [
                 (string) $order?->lease_schedule, (int) $order?->supplier_id,
                 (int) $order?->company_id, (string) $order?->order_number, $order?->status === 'cancelled',
@@ -253,9 +217,8 @@ final class OkayToPayEdits
     /**
      * @param  array{invoice: OrderInvoice, key: ?string, facts: ?array<string, mixed>, covered: bool}  $before
      * @param  array{invoice: OrderInvoice, key: ?string, facts: ?array<string, mixed>, covered: bool}  $after
-     * @param  array{facts: array<string, mixed>, covered: bool}|null  $first
      */
-    private static function changed(array $before, array $after, ?array $first): void
+    private static function changed(array $before, array $after): void
     {
         $invoice = $after['invoice'];
 
@@ -271,36 +234,9 @@ final class OkayToPayEdits
             return;
         }
 
-        if (($before['covered'] || $after['covered'])
-            && ! (self::onlyFillsInAccount($before, $after) && $first !== null && self::onlyFillsInAccount($first, $after))) {
+        if ($before['covered'] || $after['covered']) {
             self::takeBack($invoice);
         }
-    }
-
-    /**
-     * The one change that brings an invoice in and keeps its approval: its
-     * blank account is filled in and no other fact changes, in this save or
-     * the whole transaction. It is covered from then on, so the next change
-     * takes the approval back. How blank accounts should be treated is still
-     * to be decided, and ordinary approvals are given without one.
-     *
-     * Changes saved earlier, in their own transactions while the account was
-     * blank, are not seen. Seeing them would take storing the facts each
-     * approval was given for. An invoice this lets through can still never be
-     * sent, because of the settlement saved when it was approved.
-     *
-     * @param  array{facts: array<string, mixed>|null, covered: bool}  $before
-     * @param  array{facts: array<string, mixed>|null, covered: bool}  $after
-     */
-    private static function onlyFillsInAccount(array $before, array $after): bool
-    {
-        if ($before['covered'] || $before['facts'] === null || $after['facts'] === null) {
-            return false;
-        }
-
-        return $before['facts']['account'] === ''
-            && $after['facts']['account'] !== ''
-            && Arr::except($before['facts'], 'account') === Arr::except($after['facts'], 'account');
     }
 
     private static function takeBack(OrderInvoice $invoice): void

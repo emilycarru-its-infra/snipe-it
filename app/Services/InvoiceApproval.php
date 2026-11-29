@@ -44,13 +44,19 @@ class InvoiceApproval
 
             $status = $changes['approval_status'];
             $okp = app(OkayToPay::class);
-
-            // Before anything that depends on settings or on this row's own
-            // OK to pay: approving it could have a second payer pay it. An
-            // approval already given can still be saved again.
             $isNew = $status === 'approved' && ! $invoice->isApproved();
-            if ($isNew && $conflict = OkayToPayFlow::approvalConflict($invoice)) {
-                throw ValidationException::withMessages(['approval_status' => $conflict]);
+
+            // Before anything that depends on this row's own OK to pay. With
+            // no account, nothing says who pays; with a conflict, a second
+            // payer could pay it, whatever the settings. Both are shown, since
+            // setting the account may not be enough. An approval already given
+            // can still be saved again.
+            $refused = $isNew ? array_filter([
+                $okp->needsAccount($invoice) ? trans('admin/purchase-orders/general.okp_reason_account_missing') : null,
+                OkayToPayFlow::approvalConflict($invoice),
+            ]) : [];
+            if ($refused) {
+                throw ValidationException::withMessages(['approval_status' => implode(' ', $refused)]);
             }
 
             if ($isNew && $okp->purchaseIsUnclear($invoice)) {

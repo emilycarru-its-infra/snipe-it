@@ -236,6 +236,17 @@ class OkayToPay
         return $this->purchaseSettingsCover($invoice) && OkayToPayFlow::isUnclearPurchase($invoice->order);
     }
 
+    /**
+     * Whether an invoice may not be newly approved because its order has no
+     * account to say who pays. It could be a purchase, and with no account
+     * none of the purchase checks would be made. This is only for approvals
+     * and what edits do to them: it puts nothing in the purchase flow.
+     */
+    public function needsAccount(OrderInvoice $invoice): bool
+    {
+        return $this->purchaseSettingsCover($invoice) && blank($invoice->order?->funding_account);
+    }
+
     /** Whether the purchase rules apply to approving this invoice, clear or not. */
     public function coversPurchase(OrderInvoice $invoice): bool
     {

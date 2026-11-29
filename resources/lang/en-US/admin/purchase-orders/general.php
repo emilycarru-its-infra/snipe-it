@@ -718,6 +718,7 @@ return [
     'okp_reason_unknown_invoice_type' => 'Payment held: the invoice type is not recognised.',
     'okp_reason_unknown_approval_status' => 'Payment held: the approval status is not recognised.',
     'okp_reason_no_invoice_date' => 'Payment held: the invoice has no date.',
+    'okp_reason_account_missing' => 'This invoice cannot be approved yet because its order has no funding account. Set the account first, then approve it.',
     'okp_reason_purchase_account_unclear' => 'Payment held: the order does not clearly show that we pay for it. Check its account.',
     'okp_reason_asset_no_status' => 'Payment held: device :tag has no status.',
     'okp_reason_po_not_in_force' => 'Payment held: purchase order :po is not in force. It must be open or amended.',
