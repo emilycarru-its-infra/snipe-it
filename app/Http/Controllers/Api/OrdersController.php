@@ -22,6 +22,7 @@ use App\Models\OrderItem;
 use App\Models\OrderShipment;
 use App\Models\PurchaseOrder;
 use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayEdits;
 use App\Services\Leasing\OkayToPayFlow;
 use App\Services\OrderAssetProvisioner;
 use App\Services\OrderEtaRequest;
@@ -747,7 +748,8 @@ class OrdersController extends Controller
         abort_unless(Company::isCurrentUserHasAccess($order), 404);
         $target = $validated['purchase_order_id'] ?? null;
 
-        $order = DB::transaction(function () use ($order, $target, $request) {
+        // The bulk updates below do not go through the models.
+        $order = OkayToPayEdits::during([$order->id], function () use ($order, $target, $request) {
             $order = Order::whereKey($order->id)->lockForUpdate()->firstOrFail();
             $from = $order->purchase_order_id;
 
