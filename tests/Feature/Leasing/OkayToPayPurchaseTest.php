@@ -1527,11 +1527,15 @@ class OkayToPayPurchaseTest extends TestCase
     public static function unsettledApEvidence(): array
     {
         return [
-            'entered' => [['ap_status' => 'entered']],
-            'on hold' => [['ap_status' => 'on_hold']],
             'unknown status' => [['ap_status' => 'Paid?']],
-            'voucher alone' => [['ap_voucher_number' => 'V-1']],
+            'unknown status with a voucher' => [['ap_status' => 'Paid?', 'ap_voucher_number' => 'V-1']],
             'zero amount' => [['ap_paid_amount' => 0]],
+            'negative amount' => [['ap_paid_amount' => -1]],
+            'entered with a zero amount' => [['ap_status' => 'entered', 'ap_paid_amount' => 0]],
+            'on hold with a negative amount' => [['ap_status' => 'on_hold', 'ap_paid_amount' => -1]],
+            'voucher with a zero amount' => [['ap_voucher_number' => 'V-1', 'ap_paid_amount' => 0]],
+            'voucher with a method' => [['ap_voucher_number' => 'V-1', 'ap_payment_method' => 'EFT']],
+            'voucher with a reference' => [['ap_voucher_number' => 'V-1', 'ap_payment_reference' => 'R-1']],
             'payment method' => [['ap_payment_method' => 'EFT']],
             'payment reference' => [['ap_payment_reference' => 'R-1']],
             'entered with a method' => [['ap_status' => 'entered', 'ap_payment_method' => 'EFT']],
@@ -1553,7 +1557,127 @@ class OkayToPayPurchaseTest extends TestCase
             'paid amount' => [['ap_paid_amount' => 1]],
             'voided with a paid date' => [['ap_status' => 'voided', 'ap_paid_at' => '2026-09-12']],
             'on hold with a paid date' => [['ap_status' => 'on_hold', 'ap_paid_at' => '2026-09-12']],
+            'entered with an amount' => [['ap_status' => 'entered', 'ap_paid_amount' => 1]],
+            'voucher with a paid date' => [['ap_voucher_number' => 'V-1', 'ap_paid_at' => '2026-09-12']],
         ];
+    }
+
+    /** @return array<string, array{array<string, mixed>}> */
+    public static function ordinaryApProcessing(): array
+    {
+        return [
+            'entered' => [['ap_status' => 'entered']],
+            'on hold' => [['ap_status' => 'on_hold']],
+            'voucher' => [['ap_voucher_number' => 'V-1']],
+            'entered with a voucher' => [['ap_status' => 'entered', 'ap_voucher_number' => 'V-1']],
+            'on hold with a voucher' => [['ap_status' => 'on_hold', 'ap_voucher_number' => 'V-1']],
+        ];
+    }
+
+    /** @param  array<string, mixed>  $facts */
+    #[DataProvider('ordinaryApProcessing')]
+    public function test_ordinary_ap_processing_does_not_stop_an_automatic_send(array $facts): void
+    {
+        // As if entered first, so it is there for every check along the way.
+        $invoice = $this->unconsidered($facts);
+        app(OkayToPay::class)->consider($invoice);
+        $this->assertSame(OkayToPay::QUEUED, $this->accept($invoice->refresh())->okp_status);
+
+        $this->assertSame(1, $this->dispatchDue());
+        Mail::assertSentCount(1);
+    }
+
+    /** @return array<string, array{array<string, mixed>, string}> */
+    public static function ordinaryApApprovals(): array
+    {
+        $cases = [];
+        foreach (self::ordinaryApProcessing() as $name => [$facts]) {
+            $cases["$name, queue"] = [$facts, 'queue'];
+            $cases["$name, API"] = [$facts, 'API'];
+        }
+
+        return $cases;
+    }
+
+    /** @param  array<string, mixed>  $facts */
+    #[DataProvider('ordinaryApApprovals')]
+    public function test_ordinary_ap_processing_neither_stops_nor_replaces_an_approval(array $facts, string $how): void
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->ingest($this->order());
+        $this->setRow($invoice, $facts);
+        // It is no substitute for acceptance.
+        $this->assertRefusedByQueueAndApi($invoice->refresh(), null, 'acceptance evidence is missing');
+
+        $invoice = $this->accept($invoice->refresh());
+        $actor = User::factory()->superuser()->create();
+        if ($how === 'queue') {
+            $this->actingAs($actor, 'web')
+                ->patch(route('reports.procurement.invoice-approval.update', $invoice->id), ['approval_status' => 'approved'])
+                ->assertSessionHasNoErrors();
+        } else {
+            $this->actingAsForApi($actor)
+                ->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved'])
+                ->assertOk()->assertJsonPath('status', 'success');
+        }
+        $this->assertSame('approved', $invoice->refresh()->approval_status);
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    /** @return array<string, array{array<string, mixed>, ?string}> */
+    public static function apChangesAfterAClaim(): array
+    {
+        return [
+            'voucher' => [['ap_voucher_number' => 'V-1'], null],
+            'entered' => [['ap_status' => 'entered'], null],
+            'on hold' => [['ap_status' => 'on_hold'], null],
+            'paid date' => [['ap_paid_at' => '2026-09-12'], 'nothing to approve here'],
+            'paid amount, with a voucher' => [['ap_voucher_number' => 'V-1', 'ap_paid_amount' => 105], 'nothing to approve here'],
+            'scheduled' => [['ap_status' => 'scheduled'], 'nothing to approve here'],
+            'payment method' => [['ap_payment_method' => 'EFT'], 'Accounts payable already has'],
+        ];
+    }
+
+    /** @param  array<string, mixed>  $facts */
+    #[DataProvider('apChangesAfterAClaim')]
+    public function test_ap_is_checked_again_between_claim_and_handoff(array $facts, ?string $reason): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        OkayToPayDelivery::created(fn () => $this->setRow($invoice, $facts));
+
+        try {
+            $this->assertSame($reason === null ? 1 : 0, $this->dispatchDue());
+            $delivery = OkayToPayDelivery::firstOrFail();
+            $this->assertSame($reason === null ? OkayToPay::SENT : 'blocked', $delivery->status);
+            if ($reason === null) {
+                Mail::assertSentCount(1);
+            } else {
+                Mail::assertNothingSent();
+                $this->assertStringContainsString($reason, $delivery->error);
+            }
+        } finally {
+            OkayToPayDelivery::flushEventListeners();
+        }
+    }
+
+    /** @return array<string, array{array<string, mixed>}> */
+    public static function apEvidenceThatStops(): array
+    {
+        return [
+            ...array_combine(array_map(fn ($name) => "unsettled: $name", array_keys(self::unsettledApEvidence())), self::unsettledApEvidence()),
+            ...array_combine(array_map(fn ($name) => "settled: $name", array_keys(self::settledApEvidence())), self::settledApEvidence()),
+        ];
+    }
+
+    /** @param  array<string, mixed>  $facts */
+    #[DataProvider('apEvidenceThatStops')]
+    public function test_other_ap_evidence_still_stops_the_queue_and_the_api(array $facts): void
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->accept($this->ingest($this->order()));
+        $this->setRow($invoice, $facts);
+
+        $this->assertRefusedByQueueAndApi($invoice->refresh(), null, 'Accounts payable already has');
     }
 
     /** @param  array<string, mixed>  $facts */
@@ -1671,7 +1795,6 @@ class OkayToPayPurchaseTest extends TestCase
     public static function changesAfterAClaim(): array
     {
         return self::badPurchaseOrders() + [
-            'entered by AP' => ['entered', 'Accounts payable already has'],
             'paid by AP' => ['paid', 'nothing to approve here'],
         ];
     }
@@ -1680,7 +1803,7 @@ class OkayToPayPurchaseTest extends TestCase
     public function test_a_change_between_claim_and_handoff_is_caught(string $how, string $reason): void
     {
         $invoice = $this->accept($this->ingest($this->order()));
-        OkayToPayDelivery::created(fn () => in_array($how, ['entered', 'paid'], true)
+        OkayToPayDelivery::created(fn () => $how === 'paid'
             ? $this->setRow($invoice, ['ap_status' => $how])
             : $this->breakPurchaseOrder($invoice, $how));
 
@@ -1991,9 +2114,9 @@ class OkayToPayPurchaseTest extends TestCase
                 'voucher_number' => 'V-1', 'payment_method' => 'EFT', 'payment_reference' => 'R-1'],
         ];
         $unsettled = [
-            'entered' => ['status' => 'entered'],
-            'on hold' => ['status' => 'on_hold'],
-            'voucher' => ['voucher_number' => 'V-1'],
+            'entered with a method' => ['status' => 'entered', 'payment_method' => 'EFT'],
+            'on hold with no amount' => ['status' => 'on_hold', 'paid_amount' => 0],
+            'voucher with a reference' => ['voucher_number' => 'V-1', 'payment_reference' => 'R-1'],
             'method' => ['payment_method' => 'EFT'],
             'reference' => ['payment_reference' => 'R-1'],
             'negative amount' => ['paid_amount' => -1],
@@ -3272,6 +3395,8 @@ class OkayToPayPurchaseTest extends TestCase
             'accounts_payable_unknown_status' => $this->setRow($invoice, ['ap_status' => 'something_else']),
             'accounts_payable_voucher_only' => $this->setRow($invoice, ['ap_voucher_number' => 'V-1']),
             'accounts_payable_payment_reference' => $this->setRow($invoice, ['ap_payment_reference' => 'R-1']),
+            'accounts_payable_entered_with_method' => $this->setRow($invoice, ['ap_status' => 'entered', 'ap_payment_method' => 'EFT']),
+            'accounts_payable_zero_amount' => $this->setRow($invoice, ['ap_voucher_number' => 'V-1', 'ap_paid_amount' => 0]),
             'accounts_payable_payment_method' => $this->setRow($invoice, ['ap_payment_method' => 'EFT']),
             'accounts_payable_scheduled' => $this->setRow($invoice, ['ap_status' => 'scheduled']),
             'accounts_payable_voided' => $this->setRow($invoice, ['ap_status' => 'voided']),
@@ -3294,7 +3419,9 @@ class OkayToPayPurchaseTest extends TestCase
         };
 
         $invoice->refresh()->update(['approval_status' => $scenario === 'disputed' ? 'disputed' : 'approved']);
-        $this->assertSame($scenario === 'current', app(OkayToPay::class)->send($invoice));
+        $fixture = json_decode(file_get_contents(__DIR__.'/../../fixtures/okay-to-pay-policy.json'), true, flags: JSON_THROW_ON_ERROR);
+        $sends = in_array($scenario, $fixture['purchase_scenarios_that_send'], true);
+        $this->assertSame($sends, app(OkayToPay::class)->send($invoice));
 
         if ($scenario === 'unknown_delivery') {
             $this->assertSame(OkayToPay::UNCERTAIN, $invoice->refresh()->okp_status);
@@ -3302,7 +3429,7 @@ class OkayToPayPurchaseTest extends TestCase
             $this->assertFalse(app(OkayToPay::class)->send($invoice));
         }
 
-        if ($scenario === 'current') {
+        if ($sends) {
             $this->assertFalse(app(OkayToPay::class)->send($invoice));
             Mail::assertSentCount(1);
         } else {
