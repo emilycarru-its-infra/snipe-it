@@ -711,6 +711,7 @@ return [
     'okp_reason_payer_unclear' => 'Payment held: this invoice, or another with the same vendor and number, was already handled, and either its order does not clearly show who pays it or there is no proof of which lessor it was for. Check its account and lease schedule, and reconcile it by hand.',
     'okp_reason_ap_unsettled' => 'Payment held: Accounts payable already has a record of this invoice that does not show whether it was paid. Check with them before anything else is sent.',
     'okp_reason_ap_settled' => 'Accounts payable already has this invoice as paid, scheduled or voided. Their record stands, so nothing is sent and there is nothing to approve here.',
+    'okp_reason_edited' => 'Its account, schedule, vendor, date, type or number changed after it was approved, so the approval was taken back. Check it and approve it again.',
     'okp_reason_purchase_dated' => 'Approving this purchase is what lets it be paid, so it cannot be given a date. Leave the date out.',
     'okp_reason_invalid_setting' => 'Payment held: the :setting setting is not valid. Correct it in Settings > Emails or the deployment settings.',
     'okp_reason_unknown_order_status' => 'Payment held: the order status is not recognised.',

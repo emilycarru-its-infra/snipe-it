@@ -72,8 +72,15 @@ class OkayToPayAcceptance
         $order = Order::whereKey($invoice->order_id)->lockForUpdate()->first();
         // Every lock on the facts comes before the first ordinary read. MySQL
         // fixes what those see at that point, so one made earlier would miss
-        // whatever another request saved while this one waited. The vendor's
-        // is the one any invoice with this vendor and number also takes.
+        // whatever another request saved while this one waited.
+        //
+        // The claim lock is first of those shared between orders. Invoices
+        // can be linked by a vendor or number only one of them still has, so
+        // locking by what each has now would let both be claimed at once. One
+        // lock for all has no order to get wrong. It must be there to take.
+        if (! DB::table('okay_to_pay_locks')->where('name', 'claims')->lockForUpdate()->first()) {
+            throw new \RuntimeException('The OK to pay claim lock is missing. Run the migrations.');
+        }
         Supplier::whereKey($order?->supplier_id)->lockForUpdate()->first();
         // A lease is on a schedule, and a purchase never is.
         if (blank($order?->lease_schedule)) {

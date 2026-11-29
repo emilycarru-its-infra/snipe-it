@@ -53,6 +53,12 @@ class InvoiceApproval
                 throw ValidationException::withMessages(['approval_status' => $conflict]);
             }
 
+            if ($isNew && $okp->purchaseIsUnclear($invoice)) {
+                throw ValidationException::withMessages([
+                    'approval_status' => trans('admin/purchase-orders/general.okp_reason_purchase_account_unclear'),
+                ]);
+            }
+
             // Every new approval of a purchase is checked, whatever its history.
             // Saving one already given authorizes nothing new.
             $purchase = OkayToPayFlow::for($invoice)->forPurchases();

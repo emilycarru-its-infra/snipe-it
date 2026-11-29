@@ -155,16 +155,8 @@ class OkayToPay
         $order = $invoice->order;
         $flow = OkayToPayFlow::for($invoice);
 
-        // Only whether its settings cover this purchase. Nothing that has
-        // happened to it, such as accounts payable paying it, takes it out:
-        // that would also take its approval out of the checks. Those are for
-        // mismatches() to hold. Neither does a missing date or a cutoff that
-        // cannot be read, since it may not be from before the cutoff.
         if ($flow->forPurchases()) {
-            return $flow->mode() !== 'off'
-                && $flow->hasCutoff()
-                && ! $invoice->isAdjustment()
-                && ! ($invoice->invoice_date && $flow->cutoff() && $invoice->invoice_date->lt($flow->cutoff()));
+            return $this->purchaseSettingsCover($invoice);
         }
 
         $from = (string) $flow->setting('invoices_from');
@@ -188,6 +180,41 @@ class OkayToPay
         return ! $invoice->isAdjustment()
             && filled($order->lease_schedule)
             && in_array($order->funding_account, Preferences::get('leasing.okp_funding_accounts'), true);
+    }
+
+    /**
+     * Only whether the purchase settings cover an invoice with this date and
+     * type. Nothing that has happened to it, such as accounts payable paying
+     * it, takes it out: that would also take its approval out of the checks.
+     * Those are for mismatches() to hold. Neither does a missing date or a
+     * cutoff that cannot be read, since it may not be from before the cutoff.
+     */
+    private function purchaseSettingsCover(OrderInvoice $invoice): bool
+    {
+        $flow = OkayToPayFlow::purchase();
+
+        return $flow->mode() !== 'off'
+            && $flow->hasCutoff()
+            && ! $invoice->isAdjustment()
+            && ! ($invoice->invoice_date && $flow->cutoff() && $invoice->invoice_date->lt($flow->cutoff()));
+    }
+
+    /**
+     * Whether an invoice may not be newly approved because its order shows
+     * signs of being a purchase that something contradicts. It is sent by the
+     * lease rules, if at all, and those may not check it. Otherwise adding
+     * the contradiction would be a way to have it approved unchecked.
+     */
+    public function purchaseIsUnclear(OrderInvoice $invoice): bool
+    {
+        return $this->purchaseSettingsCover($invoice) && OkayToPayFlow::isUnclearPurchase($invoice->order);
+    }
+
+    /** Whether new approvals of this invoice get the purchase rules, clear or not. */
+    public function coversPurchase(OrderInvoice $invoice): bool
+    {
+        return $this->purchaseSettingsCover($invoice)
+            && (OkayToPayFlow::isPurchase($invoice->order) || OkayToPayFlow::isUnclearPurchase($invoice->order));
     }
 
     /**
@@ -356,6 +383,10 @@ class OkayToPay
         }
 
         $reasons = array_merge($reasons, $this->unknownPurchaseValues($invoice), $this->purchaseOrderMismatches($invoice));
+
+        if (OkayToPayFlow::settledUnderAnyIdentity($invoice)) {
+            $reasons[] = trans('admin/purchase-orders/general.okp_reason_historical_settlement');
+        }
 
         if (OkayToPayFlow::claims($invoice)->contains(fn (OkayToPayDelivery $other) => $other->id !== $claim?->id)) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_delivery_reserved');

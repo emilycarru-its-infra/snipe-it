@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Helpers\Helper;
 use App\Models\Traits\HasStableRouteKey;
 use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayEdits;
 use App\Services\Leasing\OkayToPayFlow;
 use App\Services\Leasing\OkayToPayHistory;
 use Carbon\Carbon;
@@ -118,6 +119,8 @@ class OrderInvoice extends Model
     protected static function booted(): void
     {
         static::updating(fn (OrderInvoice $invoice) => OkayToPayHistory::protect($invoice, original: true));
+        static::updating(fn (OrderInvoice $invoice) => OkayToPayEdits::saving($invoice));
+        static::updated(fn (OrderInvoice $invoice) => OkayToPayEdits::saved($invoice));
         static::deleting(fn (OrderInvoice $invoice) => OkayToPayHistory::protect($invoice, original: true));
         static::saved(fn (OrderInvoice $invoice) => OkayToPayHistory::protect($invoice));
         // Who it was handled for follows it to a new number, and outlives it.
@@ -126,7 +129,10 @@ class OrderInvoice extends Model
                 OkayToPayFlow::follow($invoice);
             }
         });
-        static::deleting(fn (OrderInvoice $invoice) => OkayToPayFlow::follow($invoice));
+        static::deleting(function (OrderInvoice $invoice) {
+            OkayToPayFlow::follow($invoice);
+            OkayToPayFlow::keepIdentity($invoice->id, OkayToPayFlow::identityOf($invoice)[1]);
+        });
     }
 
     /** @return HasOne<OkayToPayDelivery, $this> */
