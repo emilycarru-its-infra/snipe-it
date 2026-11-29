@@ -159,7 +159,8 @@ return [
     | ourselves. Same meanings as the lessor's settings above, but kept
     | entirely apart: nothing here falls back to them. Every recipient must be
     | on one of the internal domains below. Off, or with no cutoff, no
-    | purchase invoice is considered. With no recipient, each is held.
+    | purchase invoice is considered. With no recipient, or a setting that
+    | is not valid, each is held.
     |
     */
     // Purchase accounts whose invoices need this. An account also in
@@ -168,7 +169,8 @@ return [
     'purchase_okp_group_by_order' => (bool) env('PURCHASE_OKP_GROUP_BY_ORDER', false),
     'purchase_okp_mode' => env('PURCHASE_OKP_MODE', 'off'),
     'purchase_okp_acceptance_mode' => env('PURCHASE_OKP_ACCEPTANCE_MODE', 'explicit'),
-    'purchase_okp_review_hours' => (int) env('PURCHASE_OKP_REVIEW_HOURS', 0),
+    // Not cast to a number: that would turn a typing mistake into no wait.
+    'purchase_okp_review_hours' => env('PURCHASE_OKP_REVIEW_HOURS', 0),
     'purchase_okp_teams_channel' => env('PURCHASE_OKP_TEAMS_CHANNEL', 'Procurement'),
     'purchase_okp_invoices_from' => env('PURCHASE_OKP_INVOICES_FROM', ''),
     'purchase_okp_to' => env('PURCHASE_OKP_TO', ''),
