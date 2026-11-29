@@ -20,9 +20,20 @@ class OkayToPayInventoryReceipt
 {
     private const SOURCE = 'inventory-receipt-v1';
 
+    /**
+     * Whether any flow takes receipt from inventory actions. The action is
+     * recorded against the device, before it is known who pays its invoices.
+     */
     public function enabled(): bool
     {
-        return OkayToPay::setting('acceptance_mode') === 'inventory';
+        return collect(OkayToPayFlow::all())
+            ->contains(fn (OkayToPayFlow $flow) => $flow->setting('acceptance_mode') === 'inventory');
+    }
+
+    /** Whether this invoice's own flow takes receipt from inventory actions. */
+    public function enabledFor(OrderInvoice $invoice): bool
+    {
+        return OkayToPayFlow::for($invoice)->setting('acceptance_mode') === 'inventory';
     }
 
     public function received(Asset $asset): bool
@@ -95,7 +106,7 @@ class OkayToPayInventoryReceipt
     /** Also runs on later invoice ingest, so separate coverage invoices reuse actual receipt. */
     public function acceptIfReady(OrderInvoice $invoice): void
     {
-        if (! $this->enabled()) {
+        if (! $this->enabledFor($invoice)) {
             return;
         }
 

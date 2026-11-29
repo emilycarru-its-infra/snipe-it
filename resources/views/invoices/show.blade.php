@@ -340,7 +340,7 @@
                         @if ($okpLabel !== '')
                             <p>{{ $okpLabel }}</p>
                         @else
-                            <p class="text-muted">{{ trans('admin/purchase-orders/general.invoice_page_okp_none') }}</p>
+                            <p class="text-muted">{{ trans('admin/purchase-orders/general.'.(\App\Services\Leasing\OkayToPayFlow::for($invoice)->forPurchases() ? 'invoice_page_okp_none_purchase' : 'invoice_page_okp_none')) }}</p>
                         @endif
                         @if ($invoice->okayToPayDelivery)
                             <p class="small">

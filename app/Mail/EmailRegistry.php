@@ -25,6 +25,7 @@ use App\Notifications\RequestAssetNotification;
 use App\Notifications\WelcomeNotification;
 use App\Services\Leasing\LessorGuard;
 use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayFlow;
 use App\Services\Teams\ReportCard;
 use App\Services\Teams\TeamsCard;
 use Illuminate\Mail\Mailable;
@@ -543,7 +544,35 @@ class EmailRegistry
                     ['name' => 'from_name', 'type' => 'text', 'label' => 'From name', 'config' => 'leasing.okp_from_name', 'help' => 'The name shown beside the From address.'],
                     ['name' => 'teams_channel', 'type' => 'channel', 'label' => 'Teams channel', 'config' => 'leasing.okp_teams_channel', 'help' => 'Where held invoices are announced.'],
                 ],
-                'factory' => fn (EmailSampleData $s) => new OkayToPayMail($s->okayToPayInvoice(), sample: true),
+                'factory' => fn (EmailSampleData $s) => new OkayToPayMail($s->okayToPayInvoice(), sample: true, flow: OkayToPayFlow::lease()),
+            ],
+            [
+                'key' => OkayToPayFlow::PURCHASE,
+                'category' => 'store',
+                'label' => 'OK to pay (purchases, to accounts payable)',
+                'description' => 'Our approval-to-pay for a vendor invoice on a purchase account, sent to our own accounts payable with its purchase order number. Uses the same checks and receipt confirmation as the lessor\'s. One that does not match is held and announced in Teams. It only ever goes to university addresses, and shares no setting with the lessor\'s email.',
+                'merge_vars' => ['invoice' => 'The invoice (invoice.invoice_number, invoice.invoice_date)', 'order' => 'The order it bills', 'supplier' => 'The vendor', 'purchase_order' => 'The purchase order number', 'lines' => 'Billed lines (description, quantity, serial, amount)', 'amounts' => 'Formatted totals (amounts.subtotal, amounts.gst, amounts.total)', 'signature' => 'Who it is from'],
+                'configurable_recipients' => true,
+                'configurable_cc' => true,
+                'defaults' => fn () => ['recipients' => config('leasing.purchase_okp_to'), 'cc' => config('leasing.purchase_okp_cc')],
+                'internal_only' => true,
+                'options' => [
+                    ['name' => 'mode', 'type' => 'select', 'label' => 'Sending', 'config' => 'leasing.purchase_okp_mode', 'choices' => [
+                        'auto' => 'On — send when the invoice matches',
+                        'review' => 'Only when approved in the Invoice Approval Queue',
+                        'off' => 'Off — nothing is queued or sent',
+                    ], 'help' => 'Whether the OK to pay goes out by itself.'],
+                    ['name' => 'acceptance_mode', 'type' => 'select', 'label' => trans('admin/purchase-orders/general.okp_receipt_mode'), 'config' => 'leasing.purchase_okp_acceptance_mode', 'choices' => [
+                        'explicit' => trans('admin/purchase-orders/general.okp_receipt_mode_explicit'),
+                        'inventory' => trans('admin/purchase-orders/general.okp_receipt_mode_inventory'),
+                    ], 'help' => trans('admin/purchase-orders/general.okp_receipt_mode_help')],
+                    ['name' => 'invoices_from', 'type' => 'date', 'label' => 'Only invoices dated on or after', 'config' => 'leasing.purchase_okp_invoices_from', 'help' => 'Older invoices are ignored, even if the vendor sends them again. With no date, no invoice is considered.'],
+                    ['name' => 'review_hours', 'type' => 'number', 'label' => 'Hours to wait before sending', 'config' => 'leasing.purchase_okp_review_hours', 'help' => '0 sends on the next pass. Anything higher announces the invoice in Teams first and sends when the wait ends.'],
+                    ['name' => 'from_address', 'type' => 'email', 'label' => 'From address', 'config' => 'leasing.purchase_okp_from_address', 'help' => 'Who accounts payable sees it from. Must be an address the mail relay accepts.'],
+                    ['name' => 'from_name', 'type' => 'text', 'label' => 'From name', 'config' => 'leasing.purchase_okp_from_name', 'help' => 'The name shown beside the From address.'],
+                    ['name' => 'teams_channel', 'type' => 'channel', 'label' => 'Teams channel', 'config' => 'leasing.purchase_okp_teams_channel', 'help' => 'Where held invoices are announced.'],
+                ],
+                'factory' => fn (EmailSampleData $s) => new OkayToPayMail($s->okayToPayPurchaseInvoice(), sample: true, flow: OkayToPayFlow::purchase()),
             ],
             [
                 'key' => 'procurement.schedule_initiation',

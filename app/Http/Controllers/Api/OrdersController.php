@@ -2,17 +2,17 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Enums\ActionType;
 use App\Helpers\Helper;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\FilterRequest;
-use App\Enums\ActionType;
 use App\Http\Transformers\OrdersTransformer;
 use App\Models\Accessory;
-use App\Models\Asset;
 use App\Models\Actionlog;
+use App\Models\Asset;
 use App\Models\AssetModel;
-use App\Models\Company;
 use App\Models\CatalogItem;
+use App\Models\Company;
 use App\Models\Component;
 use App\Models\Consumable;
 use App\Models\License;
@@ -22,6 +22,8 @@ use App\Models\OrderItem;
 use App\Models\OrderShipment;
 use App\Models\PurchaseOrder;
 use App\Services\Leasing\OkayToPay;
+use App\Services\Leasing\OkayToPayEdits;
+use App\Services\Leasing\OkayToPayFlow;
 use App\Services\OrderAssetProvisioner;
 use App\Services\OrderEtaRequest;
 use App\Services\OrderRequesterNotifier;
@@ -341,10 +343,17 @@ class OrdersController extends Controller
 
             $invoice = null;
             if (! empty($data['invoice'])) {
+                // Accounts payable is told a purchase invoice's purchase order,
+                // so a re-post that names none must not clear it.
+                $invoicePurchaseOrderId = $purchaseOrderId ?? (OkayToPayFlow::isPurchase($order)
+                    ? OrderInvoice::where('order_id', $order->id)
+                        ->where('invoice_number', $data['invoice']['invoice_number'])->value('purchase_order_id')
+                    : null);
+
                 $invoice = OrderInvoice::updateOrCreate(
                     ['order_id' => $order->id, 'invoice_number' => $data['invoice']['invoice_number']],
                     [
-                        'purchase_order_id' => $purchaseOrderId,
+                        'purchase_order_id' => $invoicePurchaseOrderId,
                         'invoice_date' => $data['invoice']['invoice_date'] ?? null,
                         'subtotal' => $data['invoice']['subtotal'] ?? 0,
                         'tax_gst' => $data['invoice']['tax_gst'] ?? 0,
@@ -739,7 +748,8 @@ class OrdersController extends Controller
         abort_unless(Company::isCurrentUserHasAccess($order), 404);
         $target = $validated['purchase_order_id'] ?? null;
 
-        $order = DB::transaction(function () use ($order, $target, $request) {
+        // The bulk updates below do not go through the models.
+        $order = OkayToPayEdits::during([$order->id], function () use ($order, $target, $request) {
             $order = Order::whereKey($order->id)->lockForUpdate()->firstOrFail();
             $from = $order->purchase_order_id;
 

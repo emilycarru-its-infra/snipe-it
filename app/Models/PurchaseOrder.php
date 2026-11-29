@@ -7,6 +7,7 @@ use App\Models\Traits\Loggable;
 use App\Models\Traits\PlacesVendorOrders;
 use App\Models\Traits\Searchable;
 use App\Services\AssetCommitted;
+use App\Services\Leasing\OkayToPayEdits;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -54,6 +55,17 @@ class PurchaseOrder extends SnipeModel
     use ValidatingTrait;
 
     protected $table = 'purchase_orders';
+
+    /** With whatever it changes on the invoices charged to it, or not at all. */
+    public function save(array $options = [])
+    {
+        return OkayToPayEdits::saving($this, fn () => parent::save($options));
+    }
+
+    public function delete()
+    {
+        return OkayToPayEdits::deleting($this, fn () => parent::delete());
+    }
 
     public const STATUSES = [
         'open',

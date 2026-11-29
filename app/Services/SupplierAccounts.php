@@ -189,6 +189,22 @@ class SupplierAccounts
         return isset(self::accounts()[$account]) ? $account : null;
     }
 
+    /**
+     * The active account stored under exactly this key, read fresh. Unlike
+     * find(), it follows no legacy alias and never answers from the seed
+     * list, so a retired account is never returned.
+     */
+    public static function activeRecord(?string $key): ?SupplierAccount
+    {
+        if (blank($key)) {
+            return null;
+        }
+
+        // The database may compare keys without regard to case.
+        return SupplierAccount::active()->where('key', $key)->get()
+            ->first(fn (SupplierAccount $account) => $account->key === $key);
+    }
+
     /** @return array<string, mixed>|null */
     public static function find(?string $account): ?array
     {

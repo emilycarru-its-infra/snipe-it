@@ -10,10 +10,12 @@ use App\Models\Order;
 use App\Models\OrderInvoice;
 use App\Models\OrderItem;
 use App\Models\OrderShipment;
+use App\Models\PurchaseOrder;
 use App\Models\Setting;
 use App\Models\Supplier;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -49,6 +51,15 @@ class OkayToPayAcceptance
             'lines' => $lines,
         ];
 
+        // Only on purchases, so a snapshot that names no flow is a lease's:
+        // adding to those would make every acceptance already recorded stale.
+        if (OkayToPayFlow::for($invoice)->forPurchases()) {
+            $purchaseOrder = OkayToPayFlow::purchaseOrderFor($invoice);
+            $facts['flow'] = OkayToPayFlow::PURCHASE;
+            $facts['purchase_order'] = [$purchaseOrder?->id, $purchaseOrder?->po_number,
+                $purchaseOrder?->status, $purchaseOrder?->supplier_id];
+        }
+
         return $facts;
     }
 
@@ -57,17 +68,44 @@ class OkayToPayAcceptance
         return hash('sha256', json_encode($this->snapshot($invoice), JSON_THROW_ON_ERROR));
     }
 
+    /** For saying so once, up front. lockFacts() is what enforces it. */
+    public static function claimLockExists(): bool
+    {
+        return Schema::hasTable('okay_to_pay_locks')
+            && DB::table('okay_to_pay_locks')->where('name', 'claims')->exists();
+    }
+
     public function lockFacts(OrderInvoice $invoice): void
     {
-        Order::whereKey($invoice->order_id)->lockForUpdate()->first();
+        $order = Order::whereKey($invoice->order_id)->lockForUpdate()->first();
+        // Every lock on the facts comes before the first ordinary read. MySQL
+        // fixes what those see at that point, so one made earlier would miss
+        // whatever another request saved while this one waited.
+        //
+        // The claim lock is first of those shared between orders. Invoices
+        // can be linked by a vendor or number only one of them still has, so
+        // locking by what each has now would let both be claimed at once. One
+        // lock for all has no order to get wrong. It must be there to take.
+        if (! DB::table('okay_to_pay_locks')->where('name', 'claims')->lockForUpdate()->first()) {
+            throw new ClaimLockMissing;
+        }
+        Supplier::whereKey($order?->supplier_id)->lockForUpdate()->first();
+        // A lease is on a schedule, and a purchase never is.
+        if (blank($order?->lease_schedule)) {
+            PurchaseOrder::whereIn('id', array_filter([$invoice->purchase_order_id, $order?->purchase_order_id]))
+                ->orderBy('id')->lockForUpdate()->get();
+        }
+        OrderShipment::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
         $lines = OrderItem::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
         $ids = $lines->where('item_type', Asset::class)->pluck('item_id')->filter()->unique()->sort()->values();
+        // Last, because loading an asset also loads records it belongs to.
         Asset::withTrashed()->whereIn('id', $ids)->orderBy('id')->lockForUpdate()->get();
-        OrderShipment::where('order_id', $invoice->order_id)->orderBy('id')->lockForUpdate()->get();
-        $order = $invoice->order()->first();
-        $lessor = OkayToPay::lessor();
+        app(LessorGuard::class)->forgetPrefixes();
+        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
+        $flow = OkayToPayFlow::for($invoice, $order);
+        $lessor = $flow->lessor();
         Supplier::whereIn('id', array_filter([$order?->supplier_id, $lessor?->id]))->orderBy('id')->lockForUpdate()->get();
-        EmailTemplate::where('key', OkayToPay::KEY)->lockForUpdate()->first();
+        EmailTemplate::where('key', $flow->key)->lockForUpdate()->first();
     }
 
     public function latest(OrderInvoice $invoice): ?Acceptance
@@ -79,7 +117,7 @@ class OkayToPayAcceptance
     {
         $current = $this->fingerprint($invoice);
         $acceptance = $this->latest($invoice);
-        if (! $acceptance && app(OkayToPayInventoryReceipt::class)->enabled()) {
+        if (! $acceptance && app(OkayToPayInventoryReceipt::class)->enabledFor($invoice)) {
             return [trans('admin/purchase-orders/general.okp_reason_inventory_receipt')];
         }
         if (! $acceptance || $acceptance->decision !== 'accept') {
@@ -129,8 +167,8 @@ class OkayToPayAcceptance
             }
             if ($data['decision'] === 'accept') {
                 $okayToPay = app(OkayToPay::class);
-                if ($okayToPay->mode() === 'off' || ! $okayToPay->applies($invoice)) {
-                    throw ValidationException::withMessages(['decision' => trans('admin/purchase-orders/general.okp_reason_ineligible')]);
+                if ($okayToPay->mode($invoice) === 'off' || ! $okayToPay->applies($invoice)) {
+                    throw ValidationException::withMessages(['decision' => OkayToPayFlow::for($invoice)->ineligibleReason()]);
                 }
                 $reasons = $okayToPay->mismatches($invoice, requireAcceptance: false);
                 if ($reasons) {

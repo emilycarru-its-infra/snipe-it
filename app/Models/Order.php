@@ -6,6 +6,7 @@ use App\Models\Traits\HasStableRouteKey;
 use App\Models\Traits\Loggable;
 use App\Models\Traits\PlacesVendorOrders;
 use App\Models\Traits\Searchable;
+use App\Services\Leasing\OkayToPayEdits;
 use App\Services\OrderRequesterNotifier;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -119,6 +120,12 @@ class Order extends SnipeModel
         'eta_requested_at' => 'datetime',
         'eta_request_count' => 'integer',
     ];
+
+    /** With whatever it changes on the order's invoices, or not at all. */
+    public function save(array $options = [])
+    {
+        return OkayToPayEdits::saving($this, fn () => parent::save($options));
+    }
 
     /**
      * The attributes that should be included when searching the model.
