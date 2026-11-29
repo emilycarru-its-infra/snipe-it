@@ -10,6 +10,7 @@ use App\Mail\OkayToPayBatchMail;
 use App\Mail\OkayToPayMail;
 use App\Models\Actionlog;
 use App\Models\Asset;
+use App\Models\Company;
 use App\Models\EmailTemplate;
 use App\Models\OkayToPayDelivery;
 use App\Models\OkayToPayFlowRecord;
@@ -34,6 +35,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Mail\MailManager;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -2513,34 +2515,210 @@ class OkayToPayPurchaseTest extends TestCase
         Mail::assertNothingSent();
     }
 
-    /** @param  array<string, mixed>  $changes */
-    #[DataProvider('factEdits')]
-    public function test_an_approval_given_outside_the_checks_is_taken_back_on_the_way_in(string $model, array $changes): void
+    /** @return array<string, array{array<string, ?string>}> */
+    public static function approvedOutside(): array
     {
-        // Only the edits that take it out of scope, so that undoing one brings it in.
+        return [
+            'a blank account' => [['funding_account' => null, 'lease_schedule' => null]],
+            'a clear lease' => [self::AS_LEASE],
+        ];
+    }
+
+    /**
+     * Its approval stays, so that filling in an account someone left blank
+     * does not undo an ordinary one. It can still never be sent.
+     *
+     * @param  array<string, ?string>  $outside
+     */
+    #[DataProvider('approvedOutside')]
+    public function test_an_approval_given_outside_the_flow_stays_but_can_never_be_sent(array $outside): void
+    {
+        // Nothing handles the lease, so it is approved the ordinary way.
+        config(['leasing.okp_invoices_from' => '']);
         $invoice = $this->unconsidered();
-        $target = fn () => $model === 'order' ? $invoice->fresh()->order : $invoice->fresh();
-        $original = $target()->only(array_keys($changes));
-        $target()->update($changes);
+        $invoice->order->update($outside);
         $actor = User::factory()->superuser()->create();
         $this->actingAs($actor, 'web');
-        config(['leasing.okp_invoices_from' => '']);
-        try {
-            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
-        } catch (ValidationException) {
-            $this->assertNotSame('approved', $invoice->fresh()->approval_status);
+        app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
 
-            return;
-        }
+        $invoice->fresh()->order->update(self::AS_PURCHASE);
+        $this->assertTrue(OkayToPayFlow::for($invoice->fresh())->forPurchases());
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
 
-        $target()->update($original);
-        $this->assertReopened($invoice);
-        // Taking it back never makes it sendable: it keeps its permanent block.
-        $this->assertTrue(OkayToPayHistory::blocked($invoice->fresh()));
-        app(OkayToPay::class)->consider($invoice->fresh());
-        $this->assertFalse(app(OkayToPay::class)->send($invoice->fresh()));
-        $this->assertSame(0, $this->dispatchDue());
+        $neverSent = function () use ($invoice) {
+            $this->assertTrue(OkayToPayHistory::blocked($invoice->fresh()));
+            app(OkayToPay::class)->consider($invoice->fresh());
+            $this->assertFalse(app(OkayToPay::class)->send($invoice->fresh()));
+            $this->assertSame(0, $this->dispatchDue());
+            Mail::assertNothingSent();
+        };
+        $neverSent();
+
+        // Nor once someone takes the approval back, or it is edited since.
+        app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'pending']);
+        $invoice->fresh()->update(['invoice_date' => '2026-09-20']);
+        $neverSent();
         $this->assertRefusedByQueueAndApi($invoice->fresh(), null, 'historical approval');
+        $this->assertSame(1, OkayToPayLegacySettlement::where('invoice_id', $invoice->id)->count());
+    }
+
+    private function changePurchaseOrderFact(OrderInvoice $invoice, string $how): void
+    {
+        $order = $invoice->order;
+        $po = OkayToPayFlow::purchaseOrderFor($invoice);
+        $other = fn () => PurchaseOrder::factory()->create(['supplier_id' => $order->supplier_id]);
+        $line = $invoice->items()->first();
+        match ($how) {
+            'order PO' => $order->update(['purchase_order_id' => $other()->id]),
+            'order PO, quietly' => $order->forceFill(['purchase_order_id' => $other()->id])->saveQuietly(),
+            'order PO removed' => $order->update(['purchase_order_id' => null]),
+            'invoice PO' => $invoice->update(['purchase_order_id' => $other()->id]),
+            'PO number' => $po->update(['po_number' => 'PO-CHANGED']),
+            'PO supplier' => $po->update(['supplier_id' => Supplier::factory()->create()->id]),
+            'PO closed' => $po->update(['status' => 'closed']),
+            'PO amended' => $po->update(['status' => 'amended']),
+            'PO deleted' => $po->delete(),
+            'line PO' => $line->update(['purchase_order_id' => $other()->id]),
+            'line PO, quietly' => $line->forceFill(['purchase_order_id' => $other()->id])->saveQuietly(),
+            'line cost' => $line->update(['unit_cost' => 90]),
+            'line quantity' => $line->update(['quantity' => 2]),
+            'line description' => $line->update(['description' => 'Something else']),
+            'line device' => $line->update(['item_id' => Asset::factory()->create()->id]),
+            'line moved off the invoice' => $line->update(['invoice_id' => null]),
+            'line added' => $line->replicate()->fill(['description' => 'Extra'])->save(),
+            'line deleted' => $line->delete(),
+            'invoice total' => $invoice->update(['total' => 106]),
+            'invoice tax' => $invoice->update(['tax_gst' => 6]),
+            'quote total' => $order->update(['quote_total' => 9000]),
+            'quote unconfirmed' => $order->update(['quote_confirmed_at' => null]),
+            'quote number' => $order->update(['quote_number' => 'Q-CHANGED']),
+            'order number' => $order->update(['order_number' => 'ORD-CHANGED']),
+            'order company' => $order->update(['company_id' => Company::factory()->create()->id]),
+            'order cancelled' => $order->update(['status' => 'cancelled']),
+        };
+    }
+
+    /** @return array<string, array{string}> */
+    public static function purchaseOrderFacts(): array
+    {
+        $facts = ['order PO', 'order PO, quietly', 'order PO removed', 'invoice PO', 'PO number', 'PO supplier', 'PO closed',
+            'PO amended', 'PO deleted', 'line PO', 'line PO, quietly', 'line cost', 'line quantity', 'line description',
+            'line device', 'line moved off the invoice', 'line added', 'line deleted', 'invoice total', 'invoice tax',
+            'quote total', 'quote unconfirmed', 'quote number', 'order number', 'order company', 'order cancelled'];
+
+        return array_combine($facts, array_map(fn ($fact) => [$fact], $facts));
+    }
+
+    #[DataProvider('purchaseOrderFacts')]
+    public function test_changing_a_checked_fact_takes_the_approval_back(string $how): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        $this->changePurchaseOrderFact($invoice, $how);
+
+        $this->assertReopened($invoice);
+        $this->assertSame(OkayToPay::HELD, $invoice->fresh()->okp_status);
+        $this->assertNotNull(app(OkayToPayAcceptance::class)->latest($invoice));
+        $this->assertSame(1, OkayToPayFlowRecord::where('invoice_id', $invoice->id)->where('flow', OkayToPayFlow::PURCHASE)->count());
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+    }
+
+    /** Approved and waiting, on a purchase order of its own. */
+    private function approvedOnItsOwnPurchaseOrder(): OrderInvoice
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $order = $this->order();
+        $invoice = $this->ingest($order);
+        $invoice->update(['purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => 'PO-OWN', 'supplier_id' => $order->supplier_id])->id]);
+        $invoice = $this->accept($invoice->refresh());
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+
+        return $invoice->refresh();
+    }
+
+    public function test_an_orders_purchase_order_is_not_a_fact_of_an_invoice_with_its_own(): void
+    {
+        $invoice = $this->approvedOnItsOwnPurchaseOrder();
+        $orders = $invoice->order->purchaseOrder;
+        $orders->update(['po_number' => 'PO-CHANGED', 'status' => 'closed']);
+        $invoice->order->update(['purchase_order_id' => PurchaseOrder::factory()->create()->id]);
+        $orders->delete();
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+
+        $invoice->fresh()->purchaseOrder->update(['status' => 'closed']);
+        $this->assertReopened($invoice);
+    }
+
+    /** @return array<string, array{string}> */
+    public static function purchaseOrderPaths(): array
+    {
+        $paths = ['order form', 'PO form', 'relink API', 'relink API, only its own PO', 're-post', 'bulk PO delete'];
+
+        return array_combine($paths, array_map(fn ($path) => [$path], $paths));
+    }
+
+    #[DataProvider('purchaseOrderPaths')]
+    public function test_every_way_to_change_a_purchase_order_takes_the_approval_back(string $path): void
+    {
+        $own = $path === 'relink API, only its own PO';
+        $invoice = $own ? $this->approvedOnItsOwnPurchaseOrder() : $this->approvedAndUnsent();
+        $order = $invoice->order;
+        $po = $order->purchaseOrder;
+        $other = PurchaseOrder::factory()->create(['po_number' => 'PO-OTHER', 'supplier_id' => $order->supplier_id]);
+        $actor = User::factory()->superuser()->create();
+        $fields = ['po_number' => 'PO-CHANGED', 'status' => 'open', 'supplier_id' => $po->supplier_id, 'fiscal_year' => $po->fiscal_year];
+
+        match ($path) {
+            'order form' => $this->actingAs($actor, 'web')->put(route('orders.update', $order->id), [
+                'order_number' => $order->order_number, 'supplier_id' => $order->supplier_id, 'company_id' => $order->company_id,
+                'purchase_order_id' => $other->id,
+            ]),
+            'PO form' => $this->actingAs($actor, 'web')->put(route('purchase-orders.update', $po->id), $fields),
+            // With its own PO, only the bulk update of invoices changes it.
+            'relink API', 'relink API, only its own PO' => $this->actingAsForApi($actor)
+                ->patchJson(route('api.orders.purchase-order', $order->id), ['purchase_order_id' => $own ? $po->id : $other->id])->assertOk(),
+            're-post' => $this->actingAsForApi($actor)->postJson(route('api.orders.ingest'), [
+                'order_number' => $order->order_number, 'purchase_order_number' => 'PO-OTHER',
+                'invoice' => ['invoice_number' => 'INV-BUY-1', 'invoice_date' => '2026-09-10', 'subtotal' => 100,
+                    'tax_gst' => 5, 'tax_pst' => 0, 'shipping' => 0, 'total' => 105],
+                'items' => [['asset_id' => $invoice->items()->first()->item_id, 'description' => 'Test laptop',
+                    'quantity' => 1, 'unit_cost' => 100, 'warranty_cost' => 0]],
+            ])->assertOk(),
+            'bulk PO delete' => $this->actingAs($actor, 'web')->post(route('purchase-orders.bulk.delete'), ['ids' => [$po->id]]),
+        };
+
+        $this->assertReopened($invoice);
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+    }
+
+    #[DataProvider('purchaseOrderFacts')]
+    public function test_changing_a_fact_on_an_approved_lease_leaves_the_approval(string $how): void
+    {
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $this->changePurchaseOrderFact($invoice->refresh(), $how);
+
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+    }
+
+    public function test_receiving_and_unchanged_saves_leave_the_approval(): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        $order = $invoice->order;
+        $invoice->items()->first()->update(['received_at' => now()]);
+        $order->refresh()->recalculateStatus();
+        $this->assertSame('received', $order->fresh()->status);
+        $order->purchaseOrder->update(['title' => 'Another title', 'notes' => 'Filed']);
+        // The vendor feed clears a line's PO, which still means the invoice's.
+        $invoice->items()->first()->update(['purchase_order_id' => $order->purchase_order_id]);
+        $invoice->items()->first()->update(['purchase_order_id' => null]);
+
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
     }
 
     /** @return array<string, array{string}> */
@@ -2602,7 +2780,7 @@ class OkayToPayPurchaseTest extends TestCase
     {
         $invoice = $this->approvedAndUnsent();
         $order = $invoice->order;
-        OrderInvoice::updating(fn () => throw new \RuntimeException('Could not take the approval back'));
+        Actionlog::creating(fn () => throw new \RuntimeException('Could not take the approval back'));
 
         try {
             $order->update(['funding_account' => null]);
@@ -2611,8 +2789,7 @@ class OkayToPayPurchaseTest extends TestCase
             $this->assertSame('purchase_admin', DB::table('orders')->where('id', $order->id)->value('funding_account'));
             $this->assertSame('approved', $invoice->fresh()->approval_status);
         } finally {
-            OrderInvoice::flushEventListeners();
-            OrderInvoice::clearBootedModels();
+            Event::forget('eloquent.creating: '.Actionlog::class);
         }
     }
 

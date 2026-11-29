@@ -108,7 +108,7 @@ class OrderInvoice extends Model
 
     public function save(array $options = [])
     {
-        return DB::transaction(fn () => parent::save($options));
+        return OkayToPayEdits::saving($this, fn () => parent::save($options));
     }
 
     public function delete()
@@ -119,8 +119,6 @@ class OrderInvoice extends Model
     protected static function booted(): void
     {
         static::updating(fn (OrderInvoice $invoice) => OkayToPayHistory::protect($invoice, original: true));
-        static::updating(fn (OrderInvoice $invoice) => OkayToPayEdits::saving($invoice));
-        static::updated(fn (OrderInvoice $invoice) => OkayToPayEdits::saved($invoice));
         static::deleting(fn (OrderInvoice $invoice) => OkayToPayHistory::protect($invoice, original: true));
         static::saved(fn (OrderInvoice $invoice) => OkayToPayHistory::protect($invoice));
         // Who it was handled for follows it to a new number, and outlives it.

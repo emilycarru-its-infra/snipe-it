@@ -121,16 +121,10 @@ class Order extends SnipeModel
         'eta_request_count' => 'integer',
     ];
 
-    protected static function booted(): void
-    {
-        static::updating(fn (Order $order) => OkayToPayEdits::saving($order));
-        static::updated(fn (Order $order) => OkayToPayEdits::saved($order));
-    }
-
     /** With whatever it changes on the order's invoices, or not at all. */
     public function save(array $options = [])
     {
-        return DB::transaction(fn () => parent::save($options));
+        return OkayToPayEdits::saving($this, fn () => parent::save($options));
     }
 
     /**

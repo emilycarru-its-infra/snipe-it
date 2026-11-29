@@ -210,7 +210,7 @@ class OkayToPay
         return $this->purchaseSettingsCover($invoice) && OkayToPayFlow::isUnclearPurchase($invoice->order);
     }
 
-    /** Whether new approvals of this invoice get the purchase rules, clear or not. */
+    /** Whether the purchase rules apply to approving this invoice, clear or not. */
     public function coversPurchase(OrderInvoice $invoice): bool
     {
         return $this->purchaseSettingsCover($invoice)
