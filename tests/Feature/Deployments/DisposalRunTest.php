@@ -7,8 +7,11 @@ use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\Company;
 use App\Models\DisposalRun;
+use App\Models\EmailTemplate;
+use App\Models\Location;
 use App\Models\Statuslabel;
 use App\Models\User;
+use App\Services\EmailLogLinker;
 use Illuminate\Support\Facades\Mail;
 use Tests\TestCase;
 
@@ -424,5 +427,63 @@ class DisposalRunTest extends TestCase
             ->json('payload.run.receiving_notified_at');
         $this->assertNotNull($sent);
         Mail::assertSent(DisposalRunReceivingMail::class, 1);
+    }
+
+    public function test_typed_text_stays_text_in_the_receiving_email()
+    {
+        $link = '[Open](https://evil.example/x)';
+        $image = '![x](https://evil.example/pixel.png)';
+        $asset = $this->device('RECYCLE-1', 'Processing Recycling');
+        $asset->model->update(['name' => 'Model | '.$link]);
+        Asset::whereKey($asset->id)->update(['location_id' => Location::factory()->create(['name' => 'Room '.$link])->id]);
+        $sender = User::factory()->superuser()->create(['first_name' => $link, 'last_name' => 'Sender']);
+        $run = $this->start($asset);
+        $run->update([
+            'collector' => $link.' <b>bold</b> <https://evil.example/y>',
+            'reference' => $image."\n\n# Heading\n\n[ref]: https://evil.example/z",
+            'scheduled_window' => '\\[Open](https://evil.example/w) `code`',
+            'scheduled_date' => '2027-03-10',
+        ]);
+
+        $check = function () use ($run, $sender) {
+            $html = (new DisposalRunReceivingMail($run->fresh(), $sender))->render();
+            $this->assertDoesNotMatchRegularExpression('/(href|src)="[^"]*evil\.example/i', $html);
+            $this->assertStringNotContainsString('<b>bold</b>', $html);
+            $this->assertStringContainsString('[Open](https://evil.example/x)', $html);
+
+            return $html;
+        };
+
+        $html = $check();
+        $this->assertStringContainsString('Model | [Open]', $html);
+        $this->assertStringContainsString('&lt;b&gt;bold', $html);
+        $this->assertStringNotContainsString('>Heading</h1>', $html);
+
+        // Custom wording gets the same plain values.
+        EmailTemplate::updateOrCreate(['key' => DisposalRunReceivingMail::KEY], [
+            'body' => 'CUSTOM {{run.collector}} {{run.reference}} {{when}} {{sender.full_name}} {{#each locations}}{{@key}} {{/each}}{{#each models}}{{@key}} {{/each}}',
+        ]);
+        $this->assertStringContainsString('CUSTOM', $check());
+    }
+
+    public function test_single_line_details_reject_line_breaks()
+    {
+        $run = $this->start($this->device('RECYCLE-1', 'Processing Recycling'));
+
+        foreach (['collector', 'reference', 'scheduled_window'] as $field) {
+            $this->patch(route('disposal-runs.update', $run), [$field => "one\ntwo"])->assertSessionHasErrors($field);
+        }
+        $this->patch(route('disposal-runs.update', $run), ['notes' => "one\ntwo"])->assertSessionHasNoErrors();
+    }
+
+    public function test_the_email_log_links_the_notice_to_its_run_and_devices()
+    {
+        $asset = $this->device('RECYCLE-1', 'Processing Recycling');
+        $run = $this->start($asset);
+
+        $linked = collect(EmailLogLinker::fromData((new DisposalRunReceivingMail($run, $this->admin))->buildViewData()));
+
+        $this->assertTrue($linked->contains(fn ($model) => $model instanceof DisposalRun && $model->is($run)));
+        $this->assertTrue($linked->contains(fn ($model) => $model instanceof Asset && $model->id === $asset->id));
     }
 }

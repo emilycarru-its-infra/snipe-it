@@ -6,6 +6,7 @@ use App\Models\Asset;
 use App\Models\DisposalRun;
 use App\Models\User;
 use Illuminate\Bus\Queueable;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Mail\Mailables\Address;
 use Illuminate\Mail\Mailables\Content;
 use Illuminate\Mail\Mailables\Envelope;
@@ -22,9 +23,20 @@ class DisposalRunReceivingMail extends BaseMailable
 
     public const KEY = 'request.disposal_run_receiving';
 
-    public function __construct(public DisposalRun $run, public ?User $sender = null, public bool $updated = false)
+    /**
+     * What the email log links this email to. No body uses it, so its text
+     * never reaches one.
+     *
+     * @var array<int, Model>
+     */
+    public array $linkedRecords;
+
+    // The run and sender are not public: a public property is handed to the
+    // view as it is, in place of the plain-text values below.
+    public function __construct(protected DisposalRun $run, protected ?User $sender = null, public bool $updated = false)
     {
         $this->run->loadMissing(['assets.model.manufacturer', 'assets.location', 'assets.defaultLoc']);
+        $this->linkedRecords = array_values(array_filter([$this->run, $this->sender, ...$this->run->assets->all()]));
     }
 
     public function envelope(): Envelope
@@ -42,16 +54,31 @@ class DisposalRunReceivingMail extends BaseMailable
     public function content(): Content
     {
         $assets = $this->run->assets;
+        $counts = fn (callable $label) => $assets
+            ->groupBy(fn (Asset $asset) => self::plainText($label($asset)) ?: '—')
+            ->map->count()->sortKeys()->all();
 
+        // Both the built-in body and a custom one are Markdown, so every
+        // value is plain text before either sees it.
         return $this->bodyContent(self::KEY, 'notifications.markdown.disposal-run-receiving', [
-            'run' => $this->run,
-            'assets' => $assets,
-            'sender' => $this->sender,
+            'run' => [
+                'id' => $this->run->id,
+                'collector' => self::plainText($this->run->collector),
+                'reference' => self::plainText($this->run->reference),
+                'scheduled_date' => $this->run->scheduled_date?->toDateString(),
+                'scheduled_window' => self::plainText($this->run->scheduled_window),
+            ],
+            'assets' => $assets->map(fn (Asset $asset) => [
+                'asset_tag' => self::plainText($asset->asset_tag),
+                'serial' => self::plainText($asset->serial),
+            ])->values()->all(),
+            'count' => $assets->count(),
+            'sender' => ['full_name' => self::plainText($this->sender?->full_name ?: $this->sender?->email)],
             'updated' => $this->updated,
-            'when' => trim(($this->run->scheduled_date?->format('l, F j, Y') ?? '').', '.($this->run->scheduled_window ?: trans('mail.lease_pickup_receiving_tbc')), ', '),
-            'locations' => $assets->groupBy(fn (Asset $asset) => $asset->location?->name ?: ($asset->defaultLoc?->name ?: '—'))->map->count()->sortKeys()->all(),
+            'when' => trim(($this->run->scheduled_date?->format('l, F j, Y') ?? '').', '.(self::plainText($this->run->scheduled_window) ?: trans('mail.lease_pickup_receiving_tbc')), ', '),
+            'locations' => $counts(fn (Asset $asset) => $asset->location?->name ?: $asset->defaultLoc?->name),
             // Receiving counts boxes, not serials: one line per model.
-            'models' => $assets->groupBy(fn (Asset $asset) => trim(($asset->model->manufacturer->name ?? '').' '.($asset->model->name ?? '')) ?: '—')->map->count()->sortKeys()->all(),
+            'models' => $counts(fn (Asset $asset) => ($asset->model->manufacturer->name ?? '').' '.($asset->model->name ?? '')),
         ]);
     }
 }

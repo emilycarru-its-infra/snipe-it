@@ -86,4 +86,16 @@ class BaseMailable extends Mailable
 
         return new Content(markdown: $defaultView, with: $data);
     }
+
+    /**
+     * Text someone typed, made safe inside a Markdown body: links, images,
+     * code and table cells stay as the characters typed, on one line. Blade
+     * and Handlebars still escape the HTML, so that is left to them.
+     */
+    protected static function plainText(?string $value): string
+    {
+        $line = trim((string) preg_replace('/[\s\x00-\x1F\x7F]+/', ' ', (string) $value));
+
+        return (string) preg_replace('/([\\\\`*_\[\]|])/', '\\\\$1', $line);
+    }
 }

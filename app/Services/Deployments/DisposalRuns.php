@@ -38,10 +38,10 @@ class DisposalRuns
     public static function detailRules(): array
     {
         return [
-            'collector' => 'sometimes|nullable|string|max:191',
-            'reference' => 'sometimes|nullable|string|max:64',
+            'collector' => ['sometimes', 'nullable', 'string', 'max:191', 'not_regex:/[\r\n]/'],
+            'reference' => ['sometimes', 'nullable', 'string', 'max:64', 'not_regex:/[\r\n]/'],
             'scheduled_date' => 'sometimes|nullable|date',
-            'scheduled_window' => 'sometimes|nullable|string|max:64',
+            'scheduled_window' => ['sometimes', 'nullable', 'string', 'max:64', 'not_regex:/[\r\n]/'],
             'notes' => 'sometimes|nullable|string|max:2000',
             'notify_receiving' => 'sometimes|boolean',
         ];

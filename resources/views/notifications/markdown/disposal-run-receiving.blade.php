@@ -1,7 +1,7 @@
 @component('mail::message')
 # {{ trans('mail.disposal_receiving_heading') }}
 
-{{ trans('mail.disposal_receiving_intro', ['count' => $assets->count()]) }}
+{{ trans('mail.disposal_receiving_intro', ['count' => $count]) }}
 
 @if ($updated)
 {{ trans('mail.disposal_receiving_updated') }}
@@ -9,12 +9,12 @@
 
 **{{ trans('mail.lease_pickup_receiving_when') }}** {{ $when }}
 
-@if (filled($run->collector))
-**{{ trans('mail.disposal_receiving_collector') }}** {{ $run->collector }}
+@if (filled($run['collector']))
+**{{ trans('mail.disposal_receiving_collector') }}** {{ $run['collector'] }}
 @endif
 
-@if (filled($run->reference))
-**{{ trans('mail.disposal_receiving_reference') }}** {{ $run->reference }}
+@if (filled($run['reference']))
+**{{ trans('mail.disposal_receiving_reference') }}** {{ $run['reference'] }}
 @endif
 
 @if (count($locations) && array_keys($locations) !== ['—'])
@@ -25,14 +25,14 @@
 
 | {{ trans('general.asset_model') }} | {{ trans('mail.lease_pickup_receiving_col_qty') }} |
 | :- | -: |
-@foreach ($models as $model => $count)
-| {{ $model }} | {{ $count }} |
+@foreach ($models as $model => $quantity)
+| {{ $model }} | {{ $quantity }} |
 @endforeach
-| **{{ trans('mail.lease_pickup_receiving_total') }}** | **{{ $assets->count() }}** |
+| **{{ trans('mail.lease_pickup_receiving_total') }}** | **{{ $count }}** |
 
 </x-mail::table>
 
-@isset($sender)
-{{ trans('mail.lease_pickup_receiving_signoff', ['name' => $sender->full_name ?: $sender->email]) }}
-@endisset
+@if (filled($sender['full_name']))
+{{ trans('mail.lease_pickup_receiving_signoff', ['name' => $sender['full_name']]) }}
+@endif
 @endcomponent
