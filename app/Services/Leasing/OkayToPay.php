@@ -15,8 +15,10 @@ use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
 use App\Services\Teams\TeamsCard;
 use App\Services\Teams\TeamsNotifier;
+use Illuminate\Database\DetectsConcurrencyErrors;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -47,6 +49,8 @@ use Illuminate\Support\Facades\Mail;
  */
 class OkayToPay
 {
+    use DetectsConcurrencyErrors;
+
     public const KEY = OkayToPayFlow::LEASE;
 
     public const QUEUED = 'queued';
@@ -58,6 +62,21 @@ class OkayToPay
     public const SENDING = 'sending';
 
     public const UNCERTAIN = 'uncertain';
+
+    /**
+     * Far longer than a send can take: the mail server has 30 seconds to
+     * answer each step, and each lock wait is 50 seconds by default.
+     */
+    public const STUCK_AFTER_MINUTES = 60;
+
+    /** Tries at a handoff that only lock problems have stopped. */
+    private const HANDOFF_ATTEMPTS = 3;
+
+    /** Whether the mailer has been called for the claims being handed off. */
+    private bool $mailStarted = false;
+
+    /** @var array<int, true> invoices whose approval this pass must leave alone */
+    private array $released = [];
 
     public function __construct(private readonly TeamsNotifier $teams) {}
 
@@ -92,10 +111,12 @@ class OkayToPay
      * the invoice, so a re-posted webhook re-checks it without re-announcing
      * or moving its send time.
      */
-    public function consider(OrderInvoice $invoice, bool $defer = true): void
+    public function consider(OrderInvoice $invoice, bool $defer = true, bool $reconciled = false): void
     {
         OkayToPayHistory::protect($invoice);
-        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
+        if (! $reconciled) {
+            app(OkayToPayFlowEvidence::class)->reconcile($invoice);
+        }
         if ($this->mode($invoice) === 'off' || ! $this->applies($invoice) || $invoice->okp_status === self::SENT || OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
             return;
         }
@@ -151,6 +172,11 @@ class OkayToPay
      * a purchase. One order can never be both.
      */
     public function applies(OrderInvoice $invoice): bool
+    {
+        return OkayToPayFlow::readingOnce(fn () => $this->settingsCover($invoice));
+    }
+
+    private function settingsCover(OrderInvoice $invoice): bool
     {
         $order = $invoice->order;
         $flow = OkayToPayFlow::for($invoice);
@@ -225,6 +251,12 @@ class OkayToPay
      * @return array<int, string>
      */
     public function mismatches(OrderInvoice $invoice, bool $requireAcceptance = true, ?OkayToPayDelivery $claim = null): array
+    {
+        return OkayToPayFlow::readingOnce(fn () => $this->findMismatches($invoice, $requireAcceptance, $claim));
+    }
+
+    /** @return array<int, string> */
+    private function findMismatches(OrderInvoice $invoice, bool $requireAcceptance, ?OkayToPayDelivery $claim): array
     {
         $invoice->refresh()->load(['order.purchaseOrder', 'purchaseOrder', 'items.item']);
         $reasons = $requireAcceptance ? app(OkayToPayAcceptance::class)->reasons($invoice) : [];
@@ -460,97 +492,76 @@ class OkayToPay
 
     /**
      * The scheduled pass: send what is due or approved, hold what someone
-     * disputed, and remind the channel the day before a send.
+     * disputed, and remind the channel the day before a send. One invoice or
+     * group that fails is logged and announced, and the rest carry on. It is
+     * never sent because of that: the next pass checks it all again.
      *
-     * @return array{sent: int, held: int, reminded: int}
+     * @return array{sent: int, held: int, reminded: int, failed: int, stuck: int}
+     *
+     * @throws ClaimLockMissing
      */
     public function dispatchDue(): array
     {
-        $counts = ['sent' => 0, 'held' => 0, 'reminded' => 0];
+        $counts = ['sent' => 0, 'held' => 0, 'reminded' => 0, 'failed' => 0, 'stuck' => 0];
 
-        if (collect(OkayToPayFlow::all())->every(fn (OkayToPayFlow $flow) => $flow->mode() === 'off')) {
+        $on = collect(OkayToPayFlow::all())->first(fn (OkayToPayFlow $flow) => $flow->mode() !== 'off');
+
+        // Once, before anything is tried. Each would fail on its own.
+        if ($on && ! OkayToPayAcceptance::claimLockExists()) {
+            $missing = new ClaimLockMissing;
+            $this->alertOnce($on, 'claim-lock', 'missing', $missing->getMessage());
+
+            throw $missing;
+        }
+
+        // Even with sending off: one may have been cut off before that.
+        $counts['stuck'] = $this->flagStuckClaims();
+        if (! $on) {
             return $counts;
         }
+        $this->clearAlert('claim-lock', 'missing');
 
         $invoices = OrderInvoice::query()
             ->whereIn('okp_status', [self::QUEUED, self::HELD])
             ->with(['order', 'items.item'])
             ->get();
 
-        $ready = collect();
+        $level = DB::transactionLevel();
+        $this->released = [];
+        $groups = [];
         foreach ($invoices as $invoice) {
-            app(OkayToPayFlowEvidence::class)->reconcile($invoice);
-            $flow = OkayToPayFlow::for($invoice);
-            if ($flow->mode() === 'off') {
-                continue;
-            }
-
-            // A receiving action or corrected commercial facts may have released a held invoice.
-            if ($invoice->okp_status === self::HELD) {
-                $this->consider($invoice);
-                $invoice->refresh();
-            }
-            // An approval can release the wait, but never bypass receipt,
-            // acceptance, ownership, dispute or monetary safety checks.
-            if ($invoice->approval_status === 'approved') {
-                $ready->push($invoice);
-
-                continue;
-            }
-
-            if ($invoice->okp_status !== self::QUEUED) {
-                continue;
-            }
-
-            if ($invoice->approval_status === 'disputed') {
-                $this->hold($invoice, [trans('admin/purchase-orders/general.okp_reason_disputed')]);
-                $counts['held']++;
-
-                continue;
-            }
-
-            // Shown as held at once, not left queued for a send that cannot come.
-            if ($flow->forPurchases() && $flow->invalidSettings() !== []) {
-                $this->hold($invoice, $this->mismatches($invoice));
-                $counts['held']++;
-
-                continue;
-            }
-
-            if ($flow->mode() !== 'auto' || ! $invoice->okp_send_after) {
-                continue;
-            }
-
-            if ($invoice->okp_send_after->isPast()) {
-                // Re-checked at send time: a later invoice may have pushed
-                // the order over its quote since this one was queued.
-                $reasons = $this->mismatches($invoice);
-
-                if ($reasons) {
-                    $this->hold($invoice, $reasons);
-                    $counts['held']++;
-                } else {
-                    $ready->push($invoice);
+            try {
+                if (($key = $this->prepare($invoice, $counts)) !== null) {
+                    $groups[$key] = ($groups[$key] ?? collect())->push($invoice);
                 }
-
-                continue;
-            }
-
-            if ($this->reviewed($flow) && ! $invoice->okp_reminded_at && $invoice->okp_send_after->lte(now()->addHours($this->reminderHours($flow)))) {
-                $invoice->forceFill(['okp_reminded_at' => now()])->save();
-                $this->announce($invoice, 'reminder', false);
-                $counts['reminded']++;
+            } catch (ClaimLockMissing $e) {
+                throw $e;
+            } catch (\Throwable $e) {
+                $counts['failed']++;
+                $this->failed([$invoice->id], 'prepare', $e, $level);
             }
         }
 
-        $groups = $ready->groupBy(fn (OrderInvoice $invoice) => OkayToPayFlow::for($invoice)->groupKey($invoice));
         foreach ($groups as $group) {
-            $counts['sent'] += $group->count() > 1 ? $this->sendTogether($group) : (int) $this->send($group->first());
-            foreach ($group as $invoice) {
-                $invoice->refresh();
-                if ($invoice->approval_status === 'approved' && $invoice->okp_status !== self::SENT) {
-                    $invoice->forceFill(['approval_status' => 'pending', 'approved_at' => null, 'approved_by' => null])->save();
+            try {
+                $counts['sent'] += $group->count() > 1 ? $this->sendTogether($group) : (int) $this->send($group->first());
+                foreach ($group as $invoice) {
+                    if (isset($this->released[$invoice->id])) {
+                        // It never reached the mail server, so its approval still stands.
+                        $counts['failed']++;
+
+                        continue;
+                    }
+                    $invoice->refresh();
+                    if ($invoice->approval_status === 'approved' && $invoice->okp_status !== self::SENT) {
+                        $invoice->forceFill(['approval_status' => 'pending', 'approved_at' => null, 'approved_by' => null])->save();
+                    }
                 }
+            } catch (ClaimLockMissing $e) {
+                throw $e;
+            } catch (\Throwable $e) {
+                $counts['failed'] += $group->count();
+                $this->failed($group->pluck('id')->all(), 'send', $e, $level);
             }
         }
 
@@ -558,63 +569,230 @@ class OkayToPay
     }
 
     /**
-     * Reserve once before touching the transport. A crash or uncertain SMTP
-     * response keeps the reservation; neither a webhook nor approval retries it.
+     * Bring one waiting invoice up to date.
+     *
+     * @param  array<string, int>  $counts
+     * @return string|null the group it is ready to be sent with, if it is
+     */
+    private function prepare(OrderInvoice $invoice, array &$counts): ?string
+    {
+        app(OkayToPayFlowEvidence::class)->reconcile($invoice);
+        $flow = OkayToPayFlow::for($invoice);
+        if ($flow->mode() === 'off') {
+            return null;
+        }
+
+        // A receiving action or corrected commercial facts may have released a held invoice.
+        if ($invoice->okp_status === self::HELD) {
+            $this->consider($invoice, reconciled: true);
+            $invoice->refresh();
+        }
+        // An approval can release the wait, but never bypass receipt,
+        // acceptance, ownership, dispute or monetary safety checks.
+        if ($invoice->approval_status === 'approved') {
+            return OkayToPayFlow::for($invoice)->groupKey($invoice);
+        }
+
+        if ($invoice->okp_status !== self::QUEUED) {
+            return null;
+        }
+
+        if ($invoice->approval_status === 'disputed') {
+            $this->hold($invoice, [trans('admin/purchase-orders/general.okp_reason_disputed')]);
+            $counts['held']++;
+
+            return null;
+        }
+
+        // Shown as held at once, not left queued for a send that cannot come.
+        if ($flow->forPurchases() && $flow->invalidSettings() !== []) {
+            $this->hold($invoice, $this->mismatches($invoice));
+            $counts['held']++;
+
+            return null;
+        }
+
+        if ($flow->mode() !== 'auto' || ! $invoice->okp_send_after) {
+            return null;
+        }
+
+        if ($invoice->okp_send_after->isPast()) {
+            // Re-checked at send time: a later invoice may have pushed
+            // the order over its quote since this one was queued.
+            $reasons = $this->mismatches($invoice);
+
+            if ($reasons) {
+                $this->hold($invoice, $reasons);
+                $counts['held']++;
+
+                return null;
+            }
+
+            return OkayToPayFlow::for($invoice)->groupKey($invoice);
+        }
+
+        if ($this->reviewed($flow) && ! $invoice->okp_reminded_at && $invoice->okp_send_after->lte(now()->addHours($this->reminderHours($flow)))) {
+            $invoice->forceFill(['okp_reminded_at' => now()])->save();
+            $this->announce($invoice, 'reminder', false);
+            $counts['reminded']++;
+        }
+
+        return null;
+    }
+
+    /**
+     * Record a failure so the pass can carry on, once nothing is left open
+     * from a transaction that failed.
+     *
+     * @param  array<int, int>  $ids
+     */
+    private function failed(array $ids, string $step, \Throwable $e, int $level): void
+    {
+        if (DB::transactionLevel() > $level) {
+            DB::rollBack($level);
+        }
+
+        foreach ($ids as $id) {
+            Log::error("OK to pay: could not $step invoice $id: ".$e->getMessage(), ['exception' => $e]);
+            $this->alertAboutInvoice($id, $step, $e::class.':'.$e->getCode(), trans('admin/purchase-orders/general.okp_alert_failed'));
+        }
+    }
+
+    /**
+     * Claims still "sending" long after any send could be running were cut
+     * off, perhaps after the email went. Mark them uncertain and say so. They
+     * are never sent again: that takes a person who knows what was received.
+     *
+     * A send keeps its order and invoice locked until it is done, so one that
+     * is somehow still running is skipped, and checks this before it mails.
+     */
+    private function flagStuckClaims(): int
+    {
+        $stuck = OkayToPayDelivery::where('status', self::SENDING)
+            ->where('claimed_at', '<', now()->subMinutes(self::STUCK_AFTER_MINUTES))->orderBy('id')->get();
+        $level = DB::transactionLevel();
+        $flagged = 0;
+
+        foreach ($stuck as $delivery) {
+            try {
+                // Its invoice or order may have been deleted since.
+                $orderId = OrderInvoice::whereKey($delivery->invoice_id)->value('order_id');
+                $marked = DB::transaction(function () use ($delivery, $orderId) {
+                    $orders = Order::withoutGlobalScopes()->whereKey($orderId);
+                    $invoices = OrderInvoice::whereKey($delivery->invoice_id);
+                    $order = (clone $orders)->lock('for update skip locked')->first();
+                    $invoice = (clone $invoices)->lock('for update skip locked')->first();
+                    if ((! $order && $orders->exists()) || (! $invoice && $invoices->exists())) {
+                        return false;
+                    }
+
+                    return $this->markUncertain($delivery, $invoice, 'Interrupted while sending.');
+                });
+                if ($marked) {
+                    $flagged++;
+                    Log::error("OK to pay: claim {$delivery->id} for invoice {$delivery->invoice_id} was interrupted while sending. It is not known whether the email went.");
+                    $this->alertAboutInvoice($delivery->invoice_id, 'stuck', 'uncertain', trans('admin/purchase-orders/general.okp_alert_stuck'));
+                }
+            } catch (\Throwable $e) {
+                $this->failed([$delivery->invoice_id], 'stuck', $e, $level);
+            }
+        }
+
+        return $flagged;
+    }
+
+    /** Only from "sending", so this never overwrites an outcome that is known. */
+    private function markUncertain(OkayToPayDelivery $delivery, ?OrderInvoice $invoice, string $error): bool
+    {
+        if (! OkayToPayDelivery::whereKey($delivery->id)->where('status', self::SENDING)
+            ->update(['status' => self::UNCERTAIN, 'error' => mb_substr($error, 0, 1000)])) {
+            return false;
+        }
+
+        $invoice?->forceFill([
+            'okp_status' => self::UNCERTAIN,
+            'okp_reasons' => [trans('admin/purchase-orders/general.okp_reason_delivery_reserved')],
+            'approval_status' => 'pending',
+            'approved_at' => null,
+            'approved_by' => null,
+        ])->save();
+
+        return true;
+    }
+
+    private function alertAboutInvoice(int $id, string $step, string $problem, string $text): void
+    {
+        try {
+            // Not its own card, which can be what failed.
+            $invoice = OrderInvoice::with('order')->find($id);
+            $this->alertOnce(OkayToPayFlow::for($invoice), "$step-$id", $problem, $text, $invoice->invoice_number ?? "#$id");
+        } catch (\Throwable $e) {
+            Log::error("OK to pay: could not announce a problem with invoice $id: ".$e->getMessage());
+        }
+    }
+
+    /**
+     * Post each problem at most once a day, or again after an hour if Teams
+     * did not take it. The log has it every time.
+     */
+    private function alertOnce(OkayToPayFlow $flow, string $about, string $problem, string $text, ?string $subject = null): void
+    {
+        try {
+            // By problem, so two that alternate are still two a day.
+            $key = self::alertKey($about, $problem);
+            if (! Cache::add($key, true, now()->addHour())) {
+                return;
+            }
+
+            $title = trans('admin/purchase-orders/general.okp_alert_title').($subject === null ? '' : ' — '.$subject);
+            $posted = $this->teams->send(TeamsCard::make($title)->accent('attention')->note($text)
+                ->action(trans('admin/purchase-orders/general.okp_action_queue'), route('reports.procurement.invoice-approval', ['status' => 'all'])),
+                $flow->channel(), $flow->key);
+            if ($posted) {
+                Cache::put($key, true, now()->addDay());
+            }
+        } catch (\Throwable $e) {
+            Log::error('OK to pay: could not post an alert ('.$about.'): '.$e->getMessage());
+        }
+    }
+
+    private static function alertKey(string $about, string $problem): string
+    {
+        return 'okp-alert:'.$about.':'.hash('sha256', $problem);
+    }
+
+    /** So the same problem is posted again if it comes back. */
+    private function clearAlert(string $about, string $problem): void
+    {
+        try {
+            Cache::forget(self::alertKey($about, $problem));
+        } catch (\Throwable $e) {
+            Log::warning('OK to pay: could not clear an alert ('.$about.'): '.$e->getMessage());
+        }
+    }
+
+    /**
+     * Claim it, commit the claim, then hand it off. A crash or an uncertain
+     * answer from the mail server keeps the claim, and neither a webhook nor
+     * an approval tries it again.
      */
     public function send(OrderInvoice $invoice): bool
     {
-        $reservation = $this->reserve($invoice);
-        if (! $reservation) {
+        $this->mustNotBeInTransaction();
+        $claim = $this->reserve($invoice);
+        if (! $claim) {
             return false;
         }
-        [$current, $delivery, $to, $cc, $mail] = $reservation;
-        $sent = DB::transaction(function () use ($current, $delivery, $to, $cc, $mail) {
-            Order::whereKey($current->order_id)->lockForUpdate()->first();
-            $checked = OrderInvoice::whereKey($current->id)->lockForUpdate()->firstOrFail();
-            $reasons = $this->deliveryReasons($checked, $delivery, $to, $cc);
-            if ($reasons) {
-                $delivery->forceFill(['status' => 'blocked', 'error' => implode(' ', $reasons)])->save();
-                $this->hold($checked, $reasons);
 
-                return false;
-            }
-            try {
-                Mail::to($to)->cc($cc)->send($mail);
-            } catch (\Throwable $e) {
-                Log::error('OK to pay transport outcome uncertain for invoice '.$checked->invoice_number.': '.$e->getMessage());
-                $delivery->forceFill(['status' => self::UNCERTAIN, 'error' => mb_substr($e->getMessage(), 0, 1000)])->save();
-                $checked->forceFill([
-                    'okp_status' => self::UNCERTAIN,
-                    'okp_reasons' => [trans('admin/purchase-orders/general.okp_reason_delivery_reserved')],
-                    'approval_status' => 'pending',
-                    'approved_at' => null,
-                    'approved_by' => null,
-                ])->save();
-                $this->announce($checked, 'held', false);
-
-                return false;
-            }
-            $delivery->forceFill(['status' => self::SENT, 'completed_at' => now()])->save();
-            $checked->forceFill([
-                'okp_status' => self::SENT,
-                'okp_sent_at' => now(),
-                'okp_sent_to' => implode(', ', $to),
-                'approval_status' => 'approved',
-                'approved_at' => $checked->approved_at ?? now(),
-            ])->save();
-
-            return true;
-        });
+        $sent = $this->handOff([$claim], $claim[4]) === 1;
         $invoice->refresh();
-        if ($sent) {
-            $this->announce($invoice, 'sent', false);
-        }
 
         return $sent;
     }
 
     public function sendTogether(Collection $invoices): int
     {
+        $this->mustNotBeInTransaction();
         if ($invoices->isEmpty()) {
             return 0;
         }
@@ -648,59 +826,198 @@ class OkayToPay
         if (! $batch) {
             return 0;
         }
-        [$reservations, $mail] = $batch;
-        $sent = DB::transaction(function () use ($reservations, $mail) {
-            Order::whereKey($reservations[0][0]->order_id)->lockForUpdate()->first();
-            // All of them before the first is checked: a change to a later
-            // one made after that would otherwise go unseen.
-            OrderInvoice::whereKey(array_map(fn ($row) => $row[0]->id, $reservations))->orderBy('id')->lockForUpdate()->get();
-            $members = [];
-            $blocked = [];
-            foreach ($reservations as [$invoice, $delivery, $to, $cc]) {
-                $current = OrderInvoice::whereKey($invoice->id)->lockForUpdate()->firstOrFail();
-                $reasons = $this->deliveryReasons($current, $delivery, $to, $cc);
-                $members[] = [$current, $delivery];
-                $blocked = array_merge($blocked, $reasons);
-            }
-            if ($blocked) {
-                $blocked = array_values(array_unique($blocked));
-                foreach ($members as [$current, $delivery]) {
-                    $delivery->forceFill(['status' => 'blocked', 'error' => implode(' ', $blocked)])->save();
-                    $this->hold($current, $blocked);
-                }
 
-                return 0;
-            }
+        return $this->handOff($batch[0], $batch[1]);
+    }
+
+    /** The claim has to be committed, and its locks let go, before any mail. */
+    private function mustNotBeInTransaction(): void
+    {
+        if (app('db.transactions')->callbackApplicableTransactions()->contains('connection', DB::connection()->getName())) {
+            throw new \LogicException('An OK to pay cannot be sent inside a transaction.');
+        }
+    }
+
+    /**
+     * Send the one email for these committed claims.
+     *
+     * This locks only their order and invoices, and keeps them locked while
+     * the email goes, so nothing else waits for the mail server. It does not
+     * need the claim lock. Every rival takes that lock and then reads the
+     * claims, so once these were committed under it, every later rival finds
+     * them, under any identity that leads back to them. Nor are this order's
+     * lines and shipments locked: the gaps beside them are other orders'.
+     *
+     * If something fails before the mail starts, it certainly did not go: a
+     * lock problem is tried again, and after that the claims are let go for
+     * the next pass. Once it starts, any failure leaves them uncertain. If
+     * the process dies, they stay "sending" until flagStuckClaims().
+     *
+     * @param  array<int, array{OrderInvoice, OkayToPayDelivery, array<int, string>, array<int, string>, OkayToPayMail}>  $claims
+     * @return int how many were sent
+     */
+    private function handOff(array $claims, OkayToPayMail $mail): int
+    {
+        $level = DB::transactionLevel();
+        $this->mailStarted = false;
+
+        for ($attempt = 1; ; $attempt++) {
             try {
-                Mail::to($reservations[0][2])->cc($reservations[0][3])->send($mail);
-            } catch (\Throwable $exception) {
-                Log::error('OK to pay grouped transport outcome uncertain: '.$exception->getMessage());
-                foreach ($members as [$current, $delivery]) {
-                    $delivery->forceFill(['status' => self::UNCERTAIN, 'error' => mb_substr($exception->getMessage(), 0, 1000)])->save();
-                    $current->forceFill(['okp_status' => self::UNCERTAIN,
-                        'okp_reasons' => [trans('admin/purchase-orders/general.okp_reason_delivery_reserved')],
-                        'approval_status' => 'pending', 'approved_at' => null, 'approved_by' => null])->save();
-                    $this->announce($current, 'held', false);
+                foreach ($claims as [$invoice]) {
+                    app(OkayToPayFlowEvidence::class)->reconcile($invoice);
                 }
+                $sent = DB::transaction(fn () => $this->handOffLocked($claims, $mail));
+
+                break;
+            } catch (\Throwable $e) {
+                if (DB::transactionLevel() > $level) {
+                    DB::rollBack($level);
+                }
+                if (! $this->mailWasStarted() && $attempt < self::HANDOFF_ATTEMPTS && $this->causedByConcurrencyError($e)) {
+                    continue;
+                }
+                $this->recover($claims, $this->mailWasStarted(), $e);
 
                 return 0;
             }
-            foreach ($members as [$current, $delivery]) {
-                $delivery->forceFill(['status' => self::SENT, 'completed_at' => now()])->save();
-                $current->forceFill(['okp_status' => self::SENT, 'okp_sent_at' => now(),
-                    'okp_sent_to' => implode(', ', $reservations[0][2]), 'approval_status' => 'approved',
-                    'approved_at' => $current->approved_at ?? now()])->save();
-            }
+        }
 
-            return count($members);
-        });
         if ($sent) {
-            foreach ($reservations as $row) {
-                $this->announce($row[0]->fresh(), 'sent', false);
+            foreach ($claims as [$invoice]) {
+                $this->announce($invoice->fresh(), 'sent', false);
             }
         }
 
         return $sent;
+    }
+
+    /** Set by handOffLocked(), and kept when its transaction is rolled back. */
+    private function mailWasStarted(): bool
+    {
+        return $this->mailStarted;
+    }
+
+    /** @param  array<int, array{OrderInvoice, OkayToPayDelivery, array<int, string>, array<int, string>, OkayToPayMail}>  $claims */
+    private function handOffLocked(array $claims, OkayToPayMail $mail): int
+    {
+        Order::whereKey($claims[0][0]->order_id)->lockForUpdate()->first();
+        // All of them before the first is checked: a change to a later one
+        // made after that would otherwise go unseen. The first ordinary read
+        // comes after these, so what it sees includes the latest commits.
+        $invoices = OrderInvoice::whereKey(array_map(fn ($claim) => $claim[0]->id, $claims))
+            ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+
+        // Flagged as stuck: that is final, however late this is.
+        // Read again each time, as a try that was rolled back changed its copies.
+        $deliveries = OkayToPayDelivery::whereKey(array_map(fn ($claim) => $claim[1]->id, $claims))
+            ->where('status', self::SENDING)->get()->keyBy('id');
+        if ($deliveries->count() !== count($claims)) {
+            return 0;
+        }
+        $claims = array_map(fn ($claim) => [$claim[0], $deliveries[$claim[1]->id], $claim[2], $claim[3]], $claims);
+
+        $blocked = [];
+        foreach ($claims as [$claimed, $delivery, $to, $cc]) {
+            $invoice = $invoices->get($claimed->id);
+            $blocked = array_merge($blocked, $invoice
+                ? $this->deliveryReasons($invoice, $delivery, $to, $cc)
+                : [trans('admin/purchase-orders/general.okp_reason_ineligible')]);
+        }
+        if ($blocked) {
+            $blocked = array_values(array_unique($blocked));
+            foreach ($claims as [$claimed, $delivery]) {
+                $delivery->forceFill(['status' => 'blocked', 'error' => implode(' ', $blocked)])->save();
+                if ($invoice = $invoices->get($claimed->id)) {
+                    $this->hold($invoice, $blocked);
+                }
+            }
+
+            return 0;
+        }
+
+        [, , $to, $cc] = $claims[0];
+        $this->mailStarted = true;
+        try {
+            Mail::to($to)->cc($cc)->send($mail);
+        } catch (\Throwable $e) {
+            Log::error('OK to pay: it is not known whether the email went for '.$this->numbers($claims).': '.$e->getMessage());
+            foreach ($claims as [$claimed, $delivery]) {
+                $this->markUncertain($delivery, $invoices->get($claimed->id), $e->getMessage());
+                $this->announce($invoices->get($claimed->id), 'held', false);
+            }
+
+            return 0;
+        }
+
+        foreach ($claims as [$claimed, $delivery]) {
+            $delivery->forceFill(['status' => self::SENT, 'completed_at' => now()])->save();
+            $invoice = $invoices->get($claimed->id);
+            $invoice->forceFill([
+                'okp_status' => self::SENT,
+                'okp_sent_at' => now(),
+                'okp_sent_to' => implode(', ', $to),
+                'approval_status' => 'approved',
+                'approved_at' => $invoice->approved_at ?? now(),
+            ])->save();
+        }
+
+        return count($claims);
+    }
+
+    /**
+     * Settle claims whose handoff failed and was rolled back. Let go only if
+     * the mail certainly never started. If even this cannot be saved, say so
+     * now. They stay "sending", and flagStuckClaims() finds them later.
+     *
+     * @param  array<int, array{OrderInvoice, OkayToPayDelivery, array<int, string>, array<int, string>, OkayToPayMail}>  $claims
+     */
+    private function recover(array $claims, bool $started, \Throwable $e): void
+    {
+        Log::error('OK to pay: the handoff failed '.($started ? 'after' : 'before').' the email was started for '
+            .$this->numbers($claims).': '.$e->getMessage(), ['exception' => $e]);
+        $level = DB::transactionLevel();
+        $text = $started ? 'okp_alert_uncertain' : 'okp_alert_released';
+
+        try {
+            $released = DB::transaction(function () use ($claims, $started, $e) {
+                Order::whereKey($claims[0][0]->order_id)->lockForUpdate()->first();
+                $invoices = OrderInvoice::whereKey(array_map(fn ($claim) => $claim[0]->id, $claims))
+                    ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+
+                $released = [];
+                foreach ($claims as [$claimed, $delivery]) {
+                    $invoice = $invoices->get($claimed->id);
+                    if ($started) {
+                        $this->markUncertain($delivery, $invoice, $e->getMessage());
+                    } elseif (OkayToPayDelivery::whereKey($delivery->id)->where('status', self::SENDING)->delete()) {
+                        $invoice?->forceFill(['okp_status' => self::QUEUED, 'okp_reasons' => null])->save();
+                        $released[$claimed->id] = true;
+                    }
+                }
+
+                return $released;
+            }, self::HANDOFF_ATTEMPTS);
+            $this->released = $released + $this->released;
+        } catch (\Throwable $again) {
+            if (DB::transactionLevel() > $level) {
+                DB::rollBack($level);
+            }
+            Log::critical('OK to pay: could not save that outcome, so these are still marked as sending: '
+                .$this->numbers($claims).': '.$again->getMessage(), ['exception' => $again]);
+            // Nothing else may take its approval for one to clear.
+            $this->released = array_fill_keys(array_map(fn ($claim) => $claim[0]->id, $claims), true) + $this->released;
+            $text = 'okp_alert_unsaved';
+        }
+
+        foreach ($claims as [$claimed]) {
+            $this->alertAboutInvoice($claimed->id, 'send', $text, trans('admin/purchase-orders/general.'.$text));
+        }
+    }
+
+    /** @param  array<int, array{OrderInvoice, OkayToPayDelivery, array<int, string>, array<int, string>, OkayToPayMail}>  $claims */
+    private function numbers(array $claims): string
+    {
+        return implode(', ', array_map(fn ($claim) => $claim[0]->invoice_number, $claims));
     }
 
     private function reserve(OrderInvoice $invoice): ?array
@@ -772,8 +1089,8 @@ class OkayToPay
 
     private function deliveryReasons(OrderInvoice $checked, OkayToPayDelivery $delivery, array $to, array $cc): array
     {
+        // Everything is read afresh, but nothing more is locked: see handOff().
         $acceptance = app(OkayToPayAcceptance::class);
-        $acceptance->lockFacts($checked);
         Preferences::flush();
         SupplierAccounts::flush();
         app(LessorGuard::class)->forgetPrefixes();
@@ -869,14 +1186,19 @@ class OkayToPay
         }
 
         $card = $this->card($invoice, $event);
+        $channel = $flow->channel();
 
-        try {
-            $defer
-                ? $this->teams->sendLater($card, $flow->channel(), $flow->key)
-                : $this->teams->send($card, $flow->channel(), $flow->key);
-        } catch (\Throwable $e) {
-            Log::warning('OK to pay card failed for invoice '.$invoice->invoice_number.': '.$e->getMessage());
-        }
+        // Once any transaction has committed: posting takes as long as Teams
+        // does, and others may be waiting for locks it holds.
+        DB::afterCommit(function () use ($card, $channel, $flow, $invoice, $defer) {
+            try {
+                $defer
+                    ? $this->teams->sendLater($card, $channel, $flow->key)
+                    : $this->teams->send($card, $channel, $flow->key);
+            } catch (\Throwable $e) {
+                Log::warning('OK to pay card failed for invoice '.$invoice->invoice_number.': '.$e->getMessage());
+            }
+        });
     }
 
     public function card(OrderInvoice $invoice, string $event): TeamsCard

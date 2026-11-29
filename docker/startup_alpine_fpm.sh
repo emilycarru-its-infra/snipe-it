@@ -107,7 +107,8 @@ chown -R www-data:www-data \
   /var/lib/snipeit/keys
 
 # Migrate/create database
-php artisan migrate --force
+# One container at a time: see App\Console\Commands\MigrateOneAtATime.
+php artisan snipeit:migrate
 
 # Surface "recorded-but-missing" schema drift: a migration listed as run whose
 # column never actually landed in the DB. `migrate --force` cannot heal that,

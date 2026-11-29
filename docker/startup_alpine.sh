@@ -105,7 +105,8 @@ then
   cp -a /var/www/html/vendor/laravel/framework/src/Illuminate/Session/Console/stubs/database.stub /var/www/html/database/migrations/2021_05_06_0000_create_sessions_table.php
 fi
 
-php artisan migrate --force
+# One container at a time: see App\Console\Commands\MigrateOneAtATime.
+php artisan snipeit:migrate
 
 # Surface "recorded-but-missing" schema drift: a migration listed as run whose
 # column never actually landed in the DB. `migrate --force` cannot heal that,
