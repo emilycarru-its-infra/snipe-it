@@ -1226,6 +1226,12 @@
         "invoice_key",
         "lessor_id"
     ],
+    "okay_to_pay_identities": [
+        "created_at",
+        "id",
+        "invoice_id",
+        "invoice_key"
+    ],
     "okay_to_pay_legacy_settlements": [
         "created_at",
         "id",
@@ -1235,6 +1241,9 @@
         "reason",
         "snapshot",
         "supplier_id"
+    ],
+    "okay_to_pay_locks": [
+        "name"
     ],
     "order_invoices": [
         "ap_paid_amount",

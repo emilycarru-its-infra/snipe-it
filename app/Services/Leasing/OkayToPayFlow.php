@@ -5,10 +5,12 @@ namespace App\Services\Leasing;
 use App\Models\EmailTemplate;
 use App\Models\OkayToPayDelivery;
 use App\Models\OkayToPayFlowRecord;
+use App\Models\OkayToPayLegacySettlement;
 use App\Models\Order;
 use App\Models\OrderInvoice;
 use App\Models\PurchaseOrder;
 use App\Models\Supplier;
+use App\Models\SupplierAccount;
 use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
 use Illuminate\Support\Carbon;
@@ -94,7 +96,7 @@ final class OkayToPayFlow
      */
     public static function approvalConflict(OrderInvoice $invoice): ?string
     {
-        $records = self::records($invoice);
+        $records = self::linkedRecords($invoice);
         if ($records->isEmpty()) {
             return null;
         }
@@ -177,16 +179,17 @@ final class OkayToPayFlow
     /**
      * Whether this invoice, or any with the same vendor and number, has been
      * handled for another payer: the other flow, another lessor, or a lessor
-     * nobody can name. Permanent, because one payer may already have been
-     * told. With no lessor on the order's own schedule there is none to
+     * nobody can name. The other flow counts under any vendor and number it
+     * has had. Permanent, because one payer may already have been told. With
+     * no lessor on the order's own schedule there is none to
      * compare, and the lease checks hold it for that instead.
      */
     public function conflictsWith(OrderInvoice $invoice): bool
     {
         $lessorId = $this->lessorIdFor($invoice);
 
-        return self::records($invoice)->contains(fn (OkayToPayFlowRecord $record) => $record->flow !== $this->key
-            || ($lessorId !== 0 && $record->lessor_id !== $lessorId));
+        return self::linkedRecords($invoice)->contains('flow', '!=', $this->key)
+            || ($lessorId !== 0 && self::records($invoice)->contains('lessor_id', '!=', $lessorId));
     }
 
     /**
@@ -205,21 +208,68 @@ final class OkayToPayFlow
             ->get();
     }
 
+    /** Keep a vendor and number an invoice has had, even if nothing handled it. */
+    public static function keepIdentity(int $invoiceId, ?string $key): void
+    {
+        if ($key !== null) {
+            DB::table('okay_to_pay_identities')->insertOrIgnore([
+                'invoice_id' => $invoiceId, 'invoice_key' => $key, 'created_at' => now(),
+            ]);
+        }
+    }
+
     /**
-     * Every claim that could be for this invoice: on any row that has its
-     * vendor and number, or that a record ties to them, and under any key
-     * those have had. The one check for approval, acceptance, claiming and
-     * handing off a purchase.
+     * Every row, and every vendor and number, that leads back to this invoice
+     * through any number of edits. A row leads to each identity it has had,
+     * and an identity to each row that has had it. Either may be long gone.
+     *
+     * @return array{array<int, int>, array<int, string>} row ids, then keys
+     */
+    private static function linked(OrderInvoice $invoice): array
+    {
+        [$ids, $key] = self::identityOf($invoice);
+        $keys = array_filter([$key]);
+
+        do {
+            $found = count($ids) + count($keys);
+            foreach (['okay_to_pay_identities', 'okay_to_pay_flows', 'okay_to_pay_deliveries', 'okay_to_pay_legacy_settlements'] as $table) {
+                $rows = DB::table($table)->whereIn('invoice_id', $ids)->orWhereIn('invoice_key', $keys)->get(['invoice_id', 'invoice_key']);
+                $ids = array_values(array_unique([...$ids, ...$rows->pluck('invoice_id')->map(fn ($id) => (int) $id)->all()]));
+                $keys = array_values(array_unique([...$keys, ...$rows->pluck('invoice_key')->filter()->all()]));
+            }
+        } while (count($ids) + count($keys) > $found);
+
+        return [$ids, $keys];
+    }
+
+    /** @return Collection<int, OkayToPayFlowRecord> */
+    private static function linkedRecords(OrderInvoice $invoice): Collection
+    {
+        [$ids, $keys] = self::linked($invoice);
+
+        return OkayToPayFlowRecord::whereIn('invoice_id', $ids)->orWhereIn('invoice_key', $keys)->get();
+    }
+
+    /**
+     * Every claim for this invoice under any identity that leads back to it.
+     * The one check for approval, acceptance, claiming and handing off a
+     * purchase.
      *
      * @return Collection<int, OkayToPayDelivery>
      */
     public static function claims(OrderInvoice $invoice): Collection
     {
-        [$ids, $key] = self::identityOf($invoice);
-        $ids = self::records($invoice)->pluck('invoice_id')->merge($ids)->unique()->values()->all();
-        $keys = OkayToPayFlowRecord::whereIn('invoice_id', $ids)->pluck('invoice_key')->push($key)->filter()->unique()->values()->all();
+        [$ids, $keys] = self::linked($invoice);
 
         return OkayToPayDelivery::whereIn('invoice_id', $ids)->orWhereIn('invoice_key', $keys)->get();
+    }
+
+    /** The same for an earlier approval or send that left only a settlement. */
+    public static function settledUnderAnyIdentity(OrderInvoice $invoice): bool
+    {
+        [$ids, $keys] = self::linked($invoice);
+
+        return OkayToPayLegacySettlement::whereIn('invoice_id', $ids)->orWhereIn('invoice_key', $keys)->exists();
     }
 
     /**
@@ -260,6 +310,34 @@ final class OkayToPayFlow
             && ! SupplierAccounts::needsSchedule($order->funding_account)
             && blank($order->lease_schedule)
             && ! in_array($order->funding_account, Preferences::get('leasing.okp_funding_accounts'), true);
+    }
+
+    /**
+     * Whether an order has signs of being a purchase that something else
+     * contradicts: a purchase account, by its own kind or by being listed as
+     * one, that is on a schedule, is also listed as a lease account, or is
+     * listed but retired, missing or not really a purchase account.
+     *
+     * A clear lease is not one, and neither is an order with no such sign,
+     * such as one with no account. This is only for approvals. for() still
+     * decides how an invoice is sent.
+     */
+    public static function isUnclearPurchase(?Order $order): bool
+    {
+        $stored = (string) $order?->funding_account;
+        if ($stored === '' || self::isPurchase($order) || self::payerOf($order) === self::LEASE) {
+            return false;
+        }
+
+        // An old name still says which account was meant, retired or not.
+        $key = SupplierAccounts::LEGACY_ALIASES[$stored] ?? $stored;
+        $listed = in_array($key, Preferences::get('leasing.purchase_okp_funding_accounts'), true);
+        $kind = SupplierAccount::where('key', $key)->value('kind');
+
+        return ($listed || $kind === 'purchase')
+            && (filled($order->lease_schedule)
+                || in_array($key, Preferences::get('leasing.okp_funding_accounts'), true)
+                || ($listed && self::payerOf($order) !== self::PURCHASE));
     }
 
     /** The purchase order an invoice is charged to: its own, else its order's. */

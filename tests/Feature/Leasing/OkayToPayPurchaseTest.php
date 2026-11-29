@@ -8,6 +8,7 @@ use App\Mail\EmailRegistry;
 use App\Mail\EmailTemplateWriter;
 use App\Mail\OkayToPayBatchMail;
 use App\Mail\OkayToPayMail;
+use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\EmailTemplate;
 use App\Models\OkayToPayDelivery;
@@ -27,7 +28,9 @@ use App\Services\Leasing\OkayToPayAcceptance;
 use App\Services\Leasing\OkayToPayFlow;
 use App\Services\Leasing\OkayToPayFlowEvidence;
 use App\Services\Leasing\OkayToPayHistory;
+use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
+use Illuminate\Database\QueryException;
 use Illuminate\Mail\MailManager;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -999,7 +1002,8 @@ class OkayToPayPurchaseTest extends TestCase
         $invoice = $this->repeatedNumber(self::AS_LEASE, self::AS_PURCHASE);
         $actor = User::factory()->superuser()->create();
         $invoice->forceFill(['approval_status' => 'approved', 'approved_at' => '2026-09-15 10:00:00', 'approved_by' => $actor->id])->save();
-        $this->blur($invoice->order, 'funding cleared');
+        // Not by editing the order, which would take the approval back.
+        $this->blur($invoice->order, 'account retired');
         $this->actingAs($actor);
         $approval = app(InvoiceApproval::class);
 
@@ -2349,6 +2353,465 @@ class OkayToPayPurchaseTest extends TestCase
         $this->settle($invoice, 'something_else');
 
         $this->assertApprovalRefused($invoice->refresh());
+    }
+
+    private function contradict(Order $order, string $how, bool $undo = false): void
+    {
+        $account = DB::table('supplier_accounts')->where('key', 'purchase_admin');
+        match ($how) {
+            'schedule' => $order->refresh()->update(['lease_schedule' => $undo ? null : '700100-009']),
+            'schedule with no lessor' => $order->refresh()->update(['lease_schedule' => $undo ? null : '999999-001']),
+            'alias' => $order->refresh()->update(['funding_account' => $undo ? 'purchase_admin' : 'purchase']),
+            'on the lease list' => config(['leasing.okp_funding_accounts' => $undo
+                ? ['lease_admin', 'lease_curriculum'] : ['lease_admin', 'purchase_admin']]),
+            'unlisted, on a schedule' => [
+                config(['leasing.purchase_okp_funding_accounts' => $undo ? ['purchase_admin'] : []]),
+                $order->refresh()->update(['lease_schedule' => $undo ? null : '700100-009']),
+            ],
+            'account retired' => $account->update(['active' => $undo]),
+            'account missing' => DB::table('supplier_accounts')->where('key', $undo ? 'gone' : 'purchase_admin')
+                ->update(['key' => $undo ? 'purchase_admin' : 'gone']),
+            'account billed to a lessor' => $account->update(['payee' => $undo ? 'ecu' : 'csi']),
+            'account is a lease' => $account->update(['kind' => $undo ? 'purchase' : 'lease']),
+        };
+        SupplierAccounts::flush();
+        Preferences::flush();
+    }
+
+    /** @return array<string, array{string}> */
+    public static function contradictions(): array
+    {
+        return array_map(fn ($how) => [$how], [
+            'schedule' => 'schedule', 'schedule with no lessor' => 'schedule with no lessor', 'alias' => 'alias',
+            'on the lease list' => 'on the lease list', 'unlisted, on a schedule' => 'unlisted, on a schedule',
+            'account retired' => 'account retired', 'account missing' => 'account missing',
+            'account billed to a lessor' => 'account billed to a lessor', 'account is a lease' => 'account is a lease',
+        ]);
+    }
+
+    #[DataProvider('contradictions')]
+    public function test_a_contradiction_cannot_take_a_purchase_out_of_the_approval_checks(string $how): void
+    {
+        $invoice = $this->unconsidered();
+        $this->contradict($invoice->order, $how);
+        $this->assertFalse(OkayToPayFlow::for($invoice->fresh())->forPurchases());
+        $this->assertRefusedByQueueAndApi($invoice->fresh(), null, 'does not clearly show');
+
+        $this->contradict($invoice->order, $how, undo: true);
+        $this->assertTrue(OkayToPayFlow::for($invoice->fresh())->forPurchases());
+        $this->assertRefusedByQueueAndApi($invoice->fresh(), null, 'acceptance evidence is missing');
+    }
+
+    #[DataProvider('contradictions')]
+    public function test_a_contradiction_changes_nothing_outside_the_purchase_settings(string $how): void
+    {
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        $outside = [
+            'off' => ['leasing.purchase_okp_mode' => 'off'],
+            'no cutoff' => ['leasing.purchase_okp_invoices_from' => ''],
+            'before the cutoff' => ['leasing.purchase_okp_invoices_from' => '2026-09-11'],
+        ];
+        // With no lease cutoff either, only the purchase rule could stop it.
+        config(['leasing.okp_invoices_from' => '']);
+
+        foreach ($outside as $name => $settings) {
+            $order = $this->order(['order_number' => 'ORD-'.$name]);
+            $invoice = $this->unconsidered(order: $order, number: 'INV-'.$name);
+            $this->contradict($order, $how);
+            config(['leasing.purchase_okp_mode' => 'auto', 'leasing.purchase_okp_invoices_from' => '2026-09-10', ...$settings]);
+            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
+            $this->assertSame('approved', $invoice->fresh()->approval_status, $name);
+            $this->contradict($order, $how, undo: true);
+            config(['leasing.purchase_okp_invoices_from' => '2026-09-10']);
+        }
+    }
+
+    /** @return array<string, array{array<string, ?string>, array<int, string>}> */
+    public static function notPurchases(): array
+    {
+        return [
+            'a lease' => [self::AS_LEASE, ['purchase_admin']],
+            'a lease whose account is also on the purchase list' => [self::AS_LEASE, ['purchase_admin', 'lease_admin']],
+            'a lease account with no schedule' => [['funding_account' => 'lease_admin'], ['purchase_admin']],
+            'a blank account' => [['funding_account' => null], ['purchase_admin']],
+            'a blank account on a schedule' => [['funding_account' => null, 'lease_schedule' => '700100-009'], ['purchase_admin']],
+            'an unknown account' => [['funding_account' => 'made_up'], ['purchase_admin']],
+        ];
+    }
+
+    /**
+     * @param  array<string, ?string>  $facts
+     * @param  array<int, string>  $listed
+     */
+    #[DataProvider('notPurchases')]
+    public function test_an_order_with_no_purchase_evidence_is_approved_as_before(array $facts, array $listed): void
+    {
+        config(['leasing.okp_invoices_from' => '', 'leasing.purchase_okp_funding_accounts' => $listed]);
+        $invoice = $this->unconsidered(order: $this->order($facts));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $invoice->refresh()->order->update(['supplier_id' => Supplier::factory()->create()->id]);
+        $invoice->refresh()->update(['invoice_date' => '2026-09-20']);
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+    }
+
+    /** Approved and waiting, with nothing sent: review mode sends on the next pass. */
+    private function approvedAndUnsent(): OrderInvoice
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->accept($this->ingest($this->order()));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+
+        return $invoice->refresh();
+    }
+
+    private function assertReopened(OrderInvoice $invoice): void
+    {
+        $invoice = $invoice->fresh();
+        $this->assertSame('pending', $invoice->approval_status);
+        $this->assertNull($invoice->approved_at);
+        $this->assertNull($invoice->approved_by);
+        $this->assertTrue(Actionlog::where('item_type', OrderInvoice::class)->where('item_id', $invoice->id)
+            ->where('log_meta', 'like', '%"approval_status":{"old":"approved","new":"pending"}%')->exists());
+    }
+
+    /** @return array<string, array{string, array<string, mixed>}> */
+    public static function factEdits(): array
+    {
+        return [
+            'account cleared' => ['order', ['funding_account' => null]],
+            'another purchase account' => ['order', ['funding_account' => 'purchase_curriculum']],
+            'a lease account' => ['order', ['funding_account' => 'lease_admin', 'lease_schedule' => '700100-009']],
+            'schedule' => ['order', ['lease_schedule' => '700100-009']],
+            'supplier' => ['order', ['supplier_id' => null]],
+            'date before the cutoff' => ['invoice', ['invoice_date' => '2026-09-01']],
+            'date after the cutoff' => ['invoice', ['invoice_date' => '2026-09-20']],
+            'date cleared' => ['invoice', ['invoice_date' => null]],
+            'type' => ['invoice', ['invoice_type' => 'credit']],
+            'number' => ['invoice', ['invoice_number' => 'INV-CHANGED']],
+        ];
+    }
+
+    /** @param  array<string, mixed>  $changes */
+    #[DataProvider('factEdits')]
+    public function test_editing_an_approved_unsent_purchase_takes_the_approval_back(string $model, array $changes): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        $records = OkayToPayFlowRecord::count();
+        ($model === 'order' ? $invoice->order : $invoice)->update($changes);
+
+        $this->assertReopened($invoice);
+        $this->assertSame(OkayToPay::HELD, $invoice->fresh()->okp_status);
+        $this->assertGreaterThanOrEqual($records, OkayToPayFlowRecord::count());
+        $this->assertNotNull(app(OkayToPayAcceptance::class)->latest($invoice));
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+    }
+
+    /** @param  array<string, mixed>  $changes */
+    #[DataProvider('factEdits')]
+    public function test_an_approval_given_outside_the_checks_is_taken_back_on_the_way_in(string $model, array $changes): void
+    {
+        // Only the edits that take it out of scope, so that undoing one brings it in.
+        $invoice = $this->unconsidered();
+        $target = fn () => $model === 'order' ? $invoice->fresh()->order : $invoice->fresh();
+        $original = $target()->only(array_keys($changes));
+        $target()->update($changes);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        config(['leasing.okp_invoices_from' => '']);
+        try {
+            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
+        } catch (ValidationException) {
+            $this->assertNotSame('approved', $invoice->fresh()->approval_status);
+
+            return;
+        }
+
+        $target()->update($original);
+        $this->assertReopened($invoice);
+        // Taking it back never makes it sendable: it keeps its permanent block.
+        $this->assertTrue(OkayToPayHistory::blocked($invoice->fresh()));
+        app(OkayToPay::class)->consider($invoice->fresh());
+        $this->assertFalse(app(OkayToPay::class)->send($invoice->fresh()));
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertRefusedByQueueAndApi($invoice->fresh(), null, 'historical approval');
+    }
+
+    /** @return array<string, array{string}> */
+    public static function editPaths(): array
+    {
+        return array_map(fn ($path) => [$path], [
+            'invoice form' => 'invoice form', 'order form' => 'order form', 'vendor response API' => 'vendor response API',
+            'send to vendor API' => 'send to vendor API', 'send to vendor form' => 'send to vendor form', 're-post' => 're-post',
+        ]);
+    }
+
+    #[DataProvider('editPaths')]
+    public function test_every_way_to_edit_takes_the_approval_back(string $path): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        $order = $invoice->order;
+        $actor = User::factory()->superuser()->create();
+
+        match ($path) {
+            'invoice form' => $this->actingAs($actor, 'web')->put(route('orders.invoices.update', [$order->id, $invoice->id]), [
+                'invoice_number' => $invoice->invoice_number, 'invoice_date' => '2026-09-20',
+                'subtotal' => 100, 'tax_gst' => 5, 'tax_pst' => 0, 'shipping' => 0, 'total' => 105,
+            ]),
+            'order form' => $this->actingAs($actor, 'web')->put(route('orders.update', $order->id), [
+                'order_number' => $order->order_number, 'supplier_id' => Supplier::factory()->create()->id,
+                'purchase_order_id' => $order->purchase_order_id,
+            ]),
+            'vendor response API' => $this->actingAsForApi($actor)->postJson(route('api.orders.vendor-response', $order->id), [
+                'step' => 'sent', 'funding_account' => 'purchase_curriculum',
+            ])->assertOk(),
+            'send to vendor API' => $this->actingAsForApi($actor)->postJson(route('api.orders.send-vendor', $order->id), [
+                'lease_schedule' => '700100-009', 'test' => true,
+            ]),
+            'send to vendor form' => $this->actingAs($actor, 'web')->post(route('orders.send-vendor', $order->id), [
+                'lease_schedule' => '700100-009', 'test' => true,
+            ]),
+            're-post' => $this->ingest($order, date: '2026-09-20', asset: $invoice->items()->first()->item),
+        };
+
+        $this->assertReopened($invoice);
+        $this->assertSame(0, $this->dispatchDue());
+    }
+
+    public function test_an_edit_from_a_copy_loaded_before_the_approval_still_takes_it_back(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->accept($this->ingest($this->order()));
+        $stale = $invoice->fresh();
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+
+        $stale->update(['invoice_date' => '2026-09-20']);
+        $this->assertReopened($invoice);
+        $this->assertSame('pending', $stale->approval_status);
+    }
+
+    public function test_the_edit_and_taking_the_approval_back_happen_together_or_not_at_all(): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        $order = $invoice->order;
+        OrderInvoice::updating(fn () => throw new \RuntimeException('Could not take the approval back'));
+
+        try {
+            $order->update(['funding_account' => null]);
+            $this->fail('The edit must not be kept without taking the approval back');
+        } catch (\RuntimeException) {
+            $this->assertSame('purchase_admin', DB::table('orders')->where('id', $order->id)->value('funding_account'));
+            $this->assertSame('approved', $invoice->fresh()->approval_status);
+        } finally {
+            OrderInvoice::flushEventListeners();
+            OrderInvoice::clearBootedModels();
+        }
+    }
+
+    public function test_edits_that_change_nothing_or_come_too_late_leave_the_approval(): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        $asset = $invoice->items()->first()->item;
+        $this->setRow($invoice, ['invoice_type' => 'regular']);
+        // The vendor feed says "standard" for what a form saves as "regular".
+        $this->ingest($invoice->order, asset: $asset);
+        $invoice->refresh()->update(['notes' => 'Filed']);
+        $invoice->order->refresh()->update(['notes' => 'Filed']);
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+
+        foreach ([['ap_status' => 'paid'], ['okp_status' => 'sent', 'okp_sent_at' => now()]] as $i => $facts) {
+            $this->setRow($invoice, ['ap_status' => null, ...$facts]);
+            $invoice->fresh()->order->update(['funding_account' => $i ? 'purchase_admin' : 'purchase_curriculum']);
+            $this->assertSame('approved', $invoice->fresh()->approval_status);
+        }
+    }
+
+    public function test_edits_while_purchases_are_off_leave_the_approval(): void
+    {
+        $invoice = $this->approvedAndUnsent();
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $invoice->order->update(['funding_account' => null]);
+        $invoice->refresh()->update(['invoice_date' => '2026-09-20']);
+
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+    }
+
+    public function test_editing_an_approved_lease_leaves_the_approval(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $invoice->refresh()->order->update(['lease_schedule' => '700100-010']);
+        $invoice->refresh()->update(['invoice_date' => '2026-09-20']);
+
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+    }
+
+    /** @return array<string, array{string, string, bool, bool}> */
+    public static function replacements(): array
+    {
+        $cases = [];
+        foreach (['number', 'supplier', 'number then supplier'] as $edit) {
+            foreach (['original', 'replacement'] as $claimed) {
+                foreach ([false, true] as $handled) {
+                    foreach ([false, true] as $deleted) {
+                        $cases["$edit changed, $claimed claimed, ".($handled ? 'with' : 'no').' record'.($deleted ? ', row deleted' : '')]
+                            = [$edit, $claimed, $handled, $deleted];
+                    }
+                }
+            }
+        }
+
+        return $cases;
+    }
+
+    /** An invoice that has moved on from its first vendor and number, and one that now has them. */
+    private function replaced(string $edit, bool $handled): array
+    {
+        $order = $this->order();
+        $supplierId = $order->supplier_id;
+        $original = $handled ? $this->ingest($order) : $this->unconsidered(order: $order);
+        if ($edit !== 'supplier') {
+            $original->update(['invoice_number' => 'INV-MOVED']);
+        }
+        if ($edit !== 'number') {
+            $order->refresh()->update(['supplier_id' => Supplier::factory()->create()->id]);
+            DB::table('purchase_orders')->where('id', $order->purchase_order_id)->update(['supplier_id' => $order->supplier_id]);
+        }
+
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $next = $this->order(['order_number' => 'ORD-NEXT', 'supplier_id' => $supplierId]);
+        $this->ingest($next, asset: Asset::factory()->create());
+        // By its order, because the original can have the same number.
+        $replacement = OrderInvoice::where('order_id', $next->id)->firstOrFail();
+        $this->assertNotSame($original->id, $replacement->id);
+        config(['leasing.purchase_okp_mode' => 'auto']);
+
+        return ['original' => $original->refresh(), 'replacement' => $replacement];
+    }
+
+    #[DataProvider('replacements')]
+    public function test_only_one_of_an_invoice_and_its_replacement_can_be_claimed(string $edit, string $claimed, bool $handled, bool $deleted): void
+    {
+        $rows = $this->replaced($edit, $handled);
+        $first = $rows[$claimed];
+        $second = $rows[$claimed === 'original' ? 'replacement' : 'original'];
+
+        $first = $this->accept($first);
+        $this->travel(1)->seconds();
+        $this->assertTrue(app(OkayToPay::class)->send($first));
+        if ($deleted) {
+            $first->fresh()->delete();
+        }
+        Mail::fake();
+
+        $this->assertRefusedByQueueAndApi($second->fresh(), null, 'already been reserved');
+        try {
+            $this->accept($second->fresh());
+            $this->fail('The other one must not gain acceptance');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('already been reserved', implode(' ', $e->errors()['decision']));
+        }
+        $this->assertFalse(app(OkayToPay::class)->send($second->fresh()));
+        Mail::assertNothingSent();
+    }
+
+    public function test_claims_are_found_through_any_number_of_old_identities(): void
+    {
+        $invoice = $this->unconsidered();
+        $supplierId = $invoice->order->supplier_id;
+        $key = fn (string $number) => OkayToPayHistory::identityKey($supplierId, $number);
+        // This one was once A. Another was A, then B. A third was B, and was claimed as C.
+        foreach ([[$invoice->id, 'A'], [900001, 'A'], [900001, 'B'], [900002, 'B'], [900002, 'C']] as [$id, $number]) {
+            DB::table('okay_to_pay_identities')->insertOrIgnore(['invoice_id' => $id, 'invoice_key' => $key($number), 'created_at' => now()]);
+        }
+        $this->claim(900003, $key('C'));
+
+        $this->assertCount(1, OkayToPayFlow::claims($invoice));
+    }
+
+    public function test_a_lease_handled_under_a_changed_number_blocks_its_replacement_as_a_purchase(): void
+    {
+        config(['leasing.okp_mode' => 'off']);
+        $order = $this->order(self::AS_LEASE);
+        $lease = $this->ingest($order);
+        $this->assertNull($lease->okp_status);
+        $lease->update(['invoice_number' => 'INV-MOVED']);
+        config(['leasing.okp_mode' => 'auto']);
+        app(OkayToPay::class)->consider($lease->refresh());
+
+        $this->assertApprovalRefused(OrderInvoice::factory()->create([
+            'order_id' => $this->order(['order_number' => 'ORD-NEXT', 'supplier_id' => $order->supplier_id])->id,
+            'invoice_number' => 'INV-BUY-1', 'invoice_date' => '2026-09-10', 'approval_status' => 'pending', 'okp_status' => null,
+        ]));
+    }
+
+    public function test_an_ordinary_approval_under_a_changed_number_blocks_its_replacement(): void
+    {
+        $rows = $this->replaced('number', false);
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        app(InvoiceApproval::class)->apply($rows['original'], $actor, ['approval_status' => 'approved']);
+        config(['leasing.purchase_okp_mode' => 'auto']);
+
+        $this->assertRefusedByQueueAndApi($rows['replacement']->fresh(), null, 'historical approval');
+    }
+
+    public function test_every_claim_waits_for_the_one_claim_lock_before_anything_shared(): void
+    {
+        if (DB::getDriverName() !== 'mysql') {
+            $this->markTestSkipped('Only MySQL shows the locking reads in its SQL.');
+        }
+
+        foreach ([['INV-A', self::AS_PURCHASE], ['INV-B', self::AS_LEASE]] as [$number, $facts]) {
+            $invoice = $this->ingest($this->order($facts + ['order_number' => 'ORD-'.$number]), $number);
+            DB::flushQueryLog();
+            DB::enableQueryLog();
+            app(OkayToPayAcceptance::class)->lockFacts($invoice->fresh());
+            $locks = collect(DB::getQueryLog())->pluck('query')->skip(1)->values();
+            DB::disableQueryLog();
+
+            $at = fn (string $table) => $locks->search(fn ($sql) => str_contains($sql, "from `$table`") && str_contains($sql, 'for update'));
+            $this->assertNotFalse($at('okay_to_pay_locks'));
+            $this->assertLessThan($at('suppliers'), $at('okay_to_pay_locks'));
+            $this->assertLessThan($locks->search(fn ($sql) => ! str_contains($sql, 'for update')), $at('okay_to_pay_locks'));
+        }
+
+        // It really is held: another connection cannot take it.
+        config(['database.connections.okp_second' => config('database.connections.mysql')]);
+        try {
+            DB::connection('okp_second')->transaction(fn () => DB::connection('okp_second')
+                ->select("select * from okay_to_pay_locks where name = 'claims' for update nowait"));
+            $this->fail('A second connection took the claim lock');
+        } catch (QueryException $e) {
+            $this->assertStringContainsString('NOWAIT', $e->getMessage());
+        } finally {
+            DB::purge('okp_second');
+        }
+    }
+
+    public function test_without_its_lock_row_nothing_is_claimed(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        DB::table('okay_to_pay_locks')->delete();
+
+        try {
+            app(OkayToPay::class)->send($invoice);
+            $this->fail('A claim needs its lock');
+        } catch (\RuntimeException) {
+            $this->assertSame(0, OkayToPayDelivery::count());
+        }
+        Mail::assertNothingSent();
     }
 
     /** @return array<string, array{string}> */
