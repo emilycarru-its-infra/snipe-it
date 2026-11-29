@@ -13,6 +13,7 @@ use App\Models\CheckoutAcceptance;
 use App\Models\Component;
 use App\Models\Consumable;
 use App\Models\DeploymentWave;
+use App\Models\DisposalRun;
 use App\Models\Contract;
 use App\Models\License;
 use App\Models\LicenseSeat;
@@ -157,6 +158,22 @@ class EmailSampleData
         $pickup->setRelation('requester', $this->admin());
 
         return $pickup;
+    }
+
+    /** A booked recycling and donation pickup, for the Receiving notice. */
+    public function disposalRun(): DisposalRun
+    {
+        $run = new DisposalRun([
+            'status' => 'scheduled',
+            'collector' => 'Example Recycling',
+            'reference' => 'R-1001',
+            'scheduled_date' => now()->addWeek()->toDateString(),
+            'scheduled_window' => '10:00-12:00',
+        ]);
+        $run->id = 0;
+        $run->setRelation('assets', new \Illuminate\Database\Eloquent\Collection([$this->asset()]));
+
+        return $run;
     }
 
     /** An approved lease buyout, split all to the buyer, for the payroll notice. */

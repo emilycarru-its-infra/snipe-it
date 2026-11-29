@@ -55,7 +55,7 @@ class DisposalRunsController extends Controller
             'asset_ids' => 'required|array|min:1',
             'asset_ids.*' => 'integer',
         ] + DisposalRuns::detailRules());
-        $result = $this->runs->start($data['asset_ids'], $data, $request->user());
+        $result = $this->runs->start($data['asset_ids'], $data, $request->user(), $request->boolean('notify_receiving', true));
 
         if (! $result['run']) {
             return redirect()->route('disposal-runs.index')
@@ -91,8 +91,8 @@ class DisposalRunsController extends Controller
 
         $data = $request->validate(DisposalRuns::detailRules());
 
-        return $this->attempt($run, function (RedirectResponse $redirect) use ($run, $data) {
-            $this->runs->update($run, $data);
+        return $this->attempt($run, function (RedirectResponse $redirect) use ($request, $run, $data) {
+            $this->runs->update($run, $data, $request->user(), $request->boolean('notify_receiving', true));
 
             return $redirect->with('success', trans('admin/deployments/general.disposal_saved'));
         });

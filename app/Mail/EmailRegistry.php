@@ -381,6 +381,16 @@ class EmailRegistry
                 'factory' => fn (EmailSampleData $s) => new LeasePickupReceivingMail($s->leasePickup(true)),
             ],
             [
+                'key' => 'request.disposal_run_receiving',
+                'category' => 'requests',
+                'label' => 'Recycling and donation pickup — heads-up to Receiving',
+                'description' => 'Sent to Receiving when a recycling or donation pickup run gets a date, and again if the date, time, collector or reference changes. It lists how many of each model are going and where they wait. Recipients default to LEASING_PICKUP_RECEIVING_TO; with none set, nothing is sent. CC defaults to the pickup request team list, and whoever saved the booking is always CC\'d.',
+                'merge_vars' => ['run' => 'The run (run.id, run.collector, run.reference, run.scheduled_date, run.scheduled_window)', 'assets' => 'The devices (asset_tag, serial)', 'when' => 'Date and time, written out', 'locations' => 'Device count per room', 'models' => 'Device count per model', 'sender' => 'Who saved the booking (sender.full_name)', 'updated' => 'True when this replaces an earlier notice'],
+                'configurable_recipients' => true,
+                'configurable_cc' => true,
+                'factory' => fn (EmailSampleData $s) => new DisposalRunReceivingMail($s->disposalRun(), $s->admin()),
+            ],
+            [
                 'key' => 'request.asset_buyout_payroll',
                 'category' => 'requests',
                 'label' => 'Lease buyout payroll deduction',

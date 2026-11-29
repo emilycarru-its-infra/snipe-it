@@ -2,13 +2,18 @@
 
 namespace App\Services\Deployments;
 
+use App\Mail\DisposalRunReceivingMail;
 use App\Models\Asset;
 use App\Models\DisposalRun;
+use App\Models\EmailTemplate;
 use App\Models\Statuslabel;
+use App\Models\Supplier;
 use App\Models\User;
+use App\Services\Leasing\LessorGuard;
 use App\Services\Settings\Preferences;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Mail;
 use InvalidArgumentException;
 
 /**
@@ -38,6 +43,7 @@ class DisposalRuns
             'scheduled_date' => 'sometimes|nullable|date',
             'scheduled_window' => 'sometimes|nullable|string|max:64',
             'notes' => 'sometimes|nullable|string|max:2000',
+            'notify_receiving' => 'sometimes|boolean',
         ];
     }
 
@@ -81,9 +87,9 @@ class DisposalRuns
      * @param  array<string, mixed>  $details
      * @return array{run: DisposalRun|null, added: int, skipped: array<string, string>}
      */
-    public function start(array $assetIds, array $details, User $user): array
+    public function start(array $assetIds, array $details, User $user, bool $notifyReceiving = true): array
     {
-        return DB::transaction(function () use ($assetIds, $details, $user) {
+        $result = DB::transaction(function () use ($assetIds, $details, $user) {
             [$eligible, $skipped] = $this->split($assetIds);
             if ($eligible->isEmpty()) {
                 return ['run' => null, 'added' => 0, 'skipped' => $skipped];
@@ -95,6 +101,12 @@ class DisposalRuns
 
             return ['run' => $run, 'added' => $eligible->count(), 'skipped' => $skipped];
         });
+
+        if ($result['run'] && $notifyReceiving) {
+            $this->notifyReceiving($result['run'], $user);
+        }
+
+        return $result;
     }
 
     /**
@@ -123,14 +135,63 @@ class DisposalRuns
     }
 
     /** @param  array<string, mixed>  $details */
-    public function update(DisposalRun $run, array $details): DisposalRun
+    public function update(DisposalRun $run, array $details, User $user, bool $notifyReceiving = true): DisposalRun
     {
-        return DB::transaction(function () use ($run, $details) {
+        $run = DB::transaction(function () use ($run, $details) {
             $run = $this->fillDetails($this->lockOpen($run), $details);
             $run->save();
 
             return $run;
         });
+
+        if ($notifyReceiving) {
+            $this->notifyReceiving($run, $user);
+        }
+
+        return $run;
+    }
+
+    /**
+     * Tell Receiving when the pickup is, with the same address and team copy
+     * as a lease return. Skipped for a run with no date or no devices, a
+     * booking Receiving already has, or when no Receiving address is set.
+     * The booking is already saved, so a failed send is reported, not
+     * thrown, and saving it again retries.
+     */
+    public function notifyReceiving(DisposalRun $run, User $user): bool
+    {
+        $booking = $run->receivingBooking();
+        if (! $run->isOpen() || $booking === null || $booking === $run->receiving_notified_for
+            || ! $run->assets()->exists()) {
+            return false;
+        }
+
+        $to = EmailTemplate::recipientsFor(DisposalRunReceivingMail::KEY, config('leasing.pickup_receiving_to'));
+        if ($to === []) {
+            return false;
+        }
+        $cc = EmailTemplate::ccFor(DisposalRunReceivingMail::KEY, config('leasing.pickup_request_cc'));
+        if (filled($user->email)) {
+            $cc[] = $user->email;
+        }
+        $cc = array_values(array_diff(array_unique(array_filter($cc)), $to));
+
+        // Receiving is internal: nobody outside the organization is on this.
+        if (app(LessorGuard::class)->foreignRecipients(new Supplier, array_merge($to, $cc))) {
+            return false;
+        }
+
+        try {
+            Mail::to($to)->cc($cc)->send(new DisposalRunReceivingMail($run, $user, $run->receiving_notified_for !== null));
+        } catch (\Throwable $e) {
+            report($e);
+
+            return false;
+        }
+
+        $run->forceFill(['receiving_notified_at' => now(), 'receiving_notified_for' => $booking])->save();
+
+        return true;
     }
 
     public function cancel(DisposalRun $run): void

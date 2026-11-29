@@ -509,6 +509,7 @@ Reply to this email if the device above is not the one you are using, or if ther
     'disposal_add' => 'Add selected',
     'disposal_remove' => 'Remove',
     'disposal_save' => 'Save details',
+    'disposal_notify_receiving_hint' => 'Emails Receiving once there is a date, and again if the date, time, collector or reference changes.',
     'disposal_mark' => 'Mark as picked up',
     'disposal_confirm' => 'Mark this run as picked up? Its devices become Recycled or Donated, with the date they left.',
     'disposal_cancel' => 'Cancel run',

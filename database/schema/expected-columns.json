@@ -712,6 +712,8 @@
         "notes",
         "picked_up_at",
         "picked_up_by",
+        "receiving_notified_at",
+        "receiving_notified_for",
         "reference",
         "scheduled_date",
         "scheduled_window",

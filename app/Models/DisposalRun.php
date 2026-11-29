@@ -16,6 +16,8 @@ use Illuminate\Support\Facades\Auth;
  * @property string $status
  * @property Carbon|null $scheduled_date
  * @property Carbon|null $picked_up_at
+ * @property Carbon|null $receiving_notified_at
+ * @property string|null $receiving_notified_for
  */
 class DisposalRun extends Model
 {
@@ -41,6 +43,7 @@ class DisposalRun extends Model
     protected $casts = [
         'scheduled_date' => 'date:Y-m-d',
         'picked_up_at' => 'date:Y-m-d',
+        'receiving_notified_at' => 'datetime',
     ];
 
     /**
@@ -103,6 +106,24 @@ class DisposalRun extends Model
         $went = $asset->getRelationValue('pivot')?->getAttribute('picked_up');
 
         return $went === null ? null : (bool) $went;
+    }
+
+    /**
+     * A fingerprint of what Receiving needs to know: the date, time,
+     * collector and reference. Null until there is a date.
+     */
+    public function receivingBooking(): ?string
+    {
+        if (! $this->scheduled_date) {
+            return null;
+        }
+
+        return hash('sha256', (string) json_encode([
+            $this->scheduled_date->toDateString(),
+            (string) $this->scheduled_window,
+            (string) $this->collector,
+            (string) $this->reference,
+        ]));
     }
 
     public function isOpen(): bool

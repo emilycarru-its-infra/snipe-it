@@ -17,6 +17,9 @@
     <div class="box-header with-border dr-bar">
         <h3 class="box-title">{{ trans('admin/deployments/general.disposal_run_number', ['id' => $run->id]) }}</h3>
         <span class="label label-{{ $run->isOpen() ? 'primary' : 'default' }}">{{ trans('admin/deployments/general.disposal_status_'.$run->status) }}</span>
+        @if ($run->receiving_notified_at)
+            <span class="text-muted">{{ trans('admin/deployments/general.lease_pickups_receiving_told', ['when' => $run->receiving_notified_at->toDateString()]) }}</span>
+        @endif
         @if ($run->picked_up_at)
             <span class="text-muted">{{ trans('admin/deployments/general.disposal_left_by', ['date' => $run->picked_up_at->toDateString(), 'name' => $run->picker?->display_name]) }}</span>
         @endif
@@ -33,6 +36,12 @@
                                value="{{ old($field, $type === 'date' ? $run->{$field}?->toDateString() : $run->{$field}) }}">
                     </div>
                 @endforeach
+                <div class="dr-end">
+                    <input type="hidden" name="notify_receiving" value="0">
+                    <label title="{{ trans('admin/deployments/general.disposal_notify_receiving_hint') }}">
+                        <input type="checkbox" name="notify_receiving" value="1" checked> {{ trans('admin/deployments/general.lease_pickups_notify_receiving') }}
+                    </label>
+                </div>
                 <button type="submit" class="btn btn-sm btn-default dr-end">{{ trans('admin/deployments/general.disposal_save') }}</button>
             </form>
             <hr>
