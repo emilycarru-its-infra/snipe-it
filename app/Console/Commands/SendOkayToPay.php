@@ -31,6 +31,7 @@ class SendOkayToPay extends Command
         $this->info(sprintf('mode=%s sent=%d held=%d reminded=%d failed=%d stuck=%d', $okayToPay->mode(),
             $counts['sent'], $counts['held'], $counts['reminded'], $counts['failed'], $counts['stuck']));
 
-        return self::SUCCESS;
+        // The rest still ran. The scheduler reports this and runs the next pass as usual.
+        return $counts['failed'] ? self::FAILURE : self::SUCCESS;
     }
 }

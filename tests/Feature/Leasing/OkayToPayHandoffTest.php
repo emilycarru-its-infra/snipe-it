@@ -14,11 +14,15 @@ use App\Services\InvoiceApproval;
 use App\Services\Leasing\OkayToPay;
 use App\Services\Leasing\OkayToPayAcceptance;
 use App\Services\Leasing\OkayToPayFlow;
+use App\Services\Leasing\OkayToPayFlowEvidence;
+use App\Services\Leasing\OkayToPayHistory;
 use App\Services\Teams\TeamsCard;
 use App\Services\Teams\TeamsNotifier;
 use Closure;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Database\DatabaseTransactionsManager;
+use Illuminate\Database\Events\TransactionCommitted;
 use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Database\QueryException;
 use Illuminate\Log\Events\MessageLogged;
@@ -122,6 +126,23 @@ class OkayToPayHandoffTest extends TestCase
         return config('database.connections.'.config('database.default').'.driver') === 'mysql' ? [] : parent::connectionsToTransact();
     }
 
+    /** Before the first thing that is not rolled back, and again before the last. */
+    protected function beforeRefreshingDatabase()
+    {
+        if (config('database.connections.'.config('database.default').'.driver') === 'mysql') {
+            self::refuseUnlessForTests($this->app->environment(), DB::connection()->getDatabaseName());
+        }
+    }
+
+    /** By name, because "testing" is only what this process says about itself. */
+    private static function refuseUnlessForTests(string $environment, string $database): void
+    {
+        if ($environment !== 'testing' || ! preg_match('/_test(_\d+)?\z/', $database)) {
+            throw new \RuntimeException("Refusing to empty and refill \"$database\" ($environment). "
+                .'Its name must end in _test, or _test_ and a number, as in a parallel run.');
+        }
+    }
+
     protected function afterRefreshingDatabase()
     {
         if (DB::getDriverName() === 'mysql') {
@@ -138,6 +159,9 @@ class OkayToPayHandoffTest extends TestCase
 
     private function restoreTables(): void
     {
+        // What the server says it is, not what is configured.
+        self::refuseUnlessForTests($this->app->environment(), (string) DB::scalar('select database()'));
+
         Schema::withoutForeignKeyConstraints(function () {
             foreach ($this->tables as $table => $rows) {
                 DB::table($table)->delete();
@@ -820,6 +844,221 @@ class OkayToPayHandoffTest extends TestCase
         DB::table('okay_to_pay_locks')->insert(['name' => 'claims']);
         $this->artisan('snipeit:okay-to-pay')->assertSuccessful();
         $this->assertCount(1, $this->mails());
+    }
+
+    /** @return array<string, array{bool}> */
+    public static function leaseAndPurchase(): array
+    {
+        return ['lease' => [true], 'purchase' => [false]];
+    }
+
+    /** Whether the code now running was called, at any depth, by this method. */
+    private function calledBy(string $method, string $class = OkayToPay::class): bool
+    {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if (($frame['class'] ?? null) === $class && $frame['function'] === $method) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function assertSentAndStillApproved(OrderInvoice $approved): void
+    {
+        $now = $approved->fresh();
+        $this->assertSame(OkayToPay::SENT, $now->okp_status);
+        $this->assertNotNull($now->okp_sent_at);
+        $this->assertSame('approved', $now->approval_status);
+        $this->assertSame($approved->approved_by, $now->approved_by);
+        $this->assertEquals($approved->approved_at, $now->approved_at);
+        $this->assertSame(OkayToPay::SENT, OkayToPayDelivery::where('invoice_id', $approved->id)->sole()->status);
+        $this->assertCount(1, $this->mails());
+    }
+
+    /**
+     * The other pass finds the claim, so it reserves nothing. Any reset it
+     * then makes waits for the first one's locks, and is saved after its send.
+     */
+    #[DataProvider('leaseAndPurchase')]
+    public function test_an_overlapping_pass_cannot_clear_the_approval_of_a_sent_invoice(bool $lease): void
+    {
+        $invoice = $this->readyGroup(false, $lease)->first();
+        $this->approve($invoice);
+        $approved = $invoice->fresh();
+        $this->assertNotNull($approved->approved_by);
+
+        $this->onceClaimed(function () {
+            $this->signal('claimed');
+            $this->await('reset');
+        });
+        $this->mailer(function () {
+            $this->signal('mailing');
+            usleep(500000);
+        });
+
+        $results = $this->processes([function () {
+            DB::connection()->beforeExecuting(function (string $sql) {
+                static $reserving = false, $resetting = false;
+                if (! $reserving && $this->calledBy('reserve')) {
+                    $reserving = true;
+                    $this->signal('prepared');
+                    $this->await('claimed');
+                } elseif (! $resetting && str_starts_with($sql, 'update `order_invoices`') && str_contains($sql, '`approval_status`')) {
+                    $resetting = true;
+                    $this->signal('reset');
+                    $this->await('mailing');
+                }
+            });
+            $counts = $this->pass();
+            $this->signal('reset');
+
+            return [$counts['sent'], $counts['failed']];
+        }], function () {
+            $this->await('prepared');
+            $this->assertSame(1, $this->pass()['sent']);
+        });
+
+        $this->assertSame([[0, 0]], $results);
+        $this->assertSentAndStillApproved($approved);
+    }
+
+    /** @return array<string, array{string, bool}> */
+    public static function staleSteps(): array
+    {
+        $cases = [];
+        foreach (['lease' => true, 'purchase' => false] as $name => $lease) {
+            $cases["$name, listed by the pass"] = ['listed', $lease];
+            $cases["$name, part way through being considered"] = ['considered', $lease];
+        }
+
+        return $cases;
+    }
+
+    /** One connection reads the invoice, and another sends it before the first saves. */
+    #[DataProvider('staleSteps')]
+    public function test_a_stale_copy_cannot_undo_a_send(string $step, bool $lease): void
+    {
+        $invoice = $this->readyGroup(false, $lease)->first();
+        // Not approved when listed: one that is due by itself is checked again
+        // before it is sent, and that could hold it.
+        if ($step === 'considered') {
+            $this->approve($invoice);
+        }
+        $stale = $invoice->fresh();
+        $approved = null;
+
+        $sent = null;
+        DB::connection()->beforeExecuting(function () use ($step, $invoice, &$sent, &$approved) {
+            $now = $step === 'listed'
+                ? $this->calledBy('prepare')
+                // Past its check for a claim, and before anything is locked.
+                : $this->calledBy('consider') && $this->calledBy('blocked', OkayToPayHistory::class)
+                    && ! $this->calledBy('reconcile', OkayToPayFlowEvidence::class);
+            if ($sent === null && $now && DB::getDefaultConnection() !== 'okp_second' && DB::transactionLevel() === 0) {
+                $sent = 0;
+                $sent = $this->onSecond(function () use ($invoice, &$approved) {
+                    $sent = $this->pass()['sent'];
+                    $approved = OrderInvoice::find($invoice->id);
+
+                    return $sent;
+                });
+            }
+        });
+
+        $step === 'listed' ? $this->assertSame(0, $this->pass()['failed']) : app(OkayToPay::class)->consider($stale);
+
+        $this->assertSame(1, $sent);
+        // On the connection that was behind, not the one that sent it.
+        $this->assertSentAndStillApproved($approved->setConnection(DB::getDefaultConnection()));
+        $this->assertSame($step === 'considered', $approved->approved_by !== null);
+    }
+
+    #[DataProvider('sends')]
+    public function test_failing_to_read_an_invoice_after_its_send_changes_nothing(bool $grouped, bool $lease): void
+    {
+        // Reviewed sends post a card, which reads the invoice again.
+        config(['leasing.okp_review_hours' => 24, 'leasing.purchase_okp_review_hours' => 24]);
+        $invoices = $this->readyGroup($grouped, $lease);
+        $invoices->each(fn ($invoice) => $this->approve($invoice));
+        $this->cards = [];
+
+        $committed = false;
+        $failed = 0;
+        Event::listen(function (TransactionCommitted $event) use (&$committed) {
+            $committed = $committed || ($event->connection->transactionLevel() === 0 && $this->mails() !== []);
+        });
+        DB::connection()->beforeExecuting(function (string $sql) use (&$committed, &$failed) {
+            if ($committed && str_starts_with($sql, 'select * from `order_invoices`')) {
+                $failed++;
+                throw new \RuntimeException('Could not read it');
+            }
+        });
+
+        $this->artisan('snipeit:okay-to-pay')->expectsOutputToContain('sent='.$invoices->count())->assertSuccessful();
+        $committed = false;
+        // Otherwise nothing after the commit was tested.
+        $this->assertGreaterThan(0, $failed);
+        $this->assertSame([], array_filter($this->cards, fn ($card) => str_contains($card, 'needs attention')));
+        $this->assertSame([OkayToPay::SENT], OkayToPayDelivery::distinct()->pluck('status')->all());
+        foreach ($invoices as $invoice) {
+            $this->assertSame([OkayToPay::SENT, 'approved'], array_values($invoice->fresh()->only(['okp_status', 'approval_status'])));
+        }
+    }
+
+    public function test_the_command_fails_if_anything_did_and_the_next_one_still_runs(): void
+    {
+        $bad = $this->ready('INV-BAD');
+        $good = $this->ready('INV-GOOD');
+        $this->travel(1)->seconds();
+        DB::statement('set session innodb_lock_wait_timeout = 1');
+        config(['database.connections.okp_second' => config('database.connections.'.DB::getDefaultConnection())]);
+        $second = DB::connection('okp_second');
+        $second->beginTransaction();
+        $second->select('select * from order_invoices where id = ? for update', [$bad->id]);
+
+        $this->artisan('snipeit:okay-to-pay')->expectsOutputToContain('failed=1')->assertFailed();
+        $this->assertSame(OkayToPay::SENT, $good->fresh()->okp_status);
+        $second->rollBack();
+
+        // How the scheduler ends a run: whatever it returned, the next can start.
+        $event = collect($this->app->make(Schedule::class)->events())
+            ->sole(fn ($event) => str_contains((string) $event->command, 'snipeit:okay-to-pay'));
+        $this->assertTrue($event->withoutOverlapping);
+        $this->assertTrue($event->mutex->create($event));
+        $this->assertTrue($event->shouldSkipDueToOverlapping());
+        $event->finish($this->app, 1);
+        $this->assertFalse($event->mutex->exists($event));
+
+        $this->artisan('snipeit:okay-to-pay')->expectsOutputToContain('sent=1')->assertSuccessful();
+    }
+
+    public function test_an_uncertain_send_also_makes_the_command_fail(): void
+    {
+        $this->readyGroup(false);
+        $this->mailer(fn () => throw new \RuntimeException('Connection lost'));
+
+        $this->artisan('snipeit:okay-to-pay')->expectsOutputToContain('failed=1')->assertFailed();
+        $this->assertSame(OkayToPay::UNCERTAIN, OkayToPayDelivery::sole()->status);
+        $this->artisan('snipeit:okay-to-pay')->assertSuccessful();
+    }
+
+    public function test_tables_are_only_put_back_in_a_test_database(): void
+    {
+        self::refuseUnlessForTests('testing', 'snipeit_test');
+        self::refuseUnlessForTests('testing', 'snipeit_test_4');
+
+        foreach ([['testing', 'snipeit'], ['testing', 'snipeit_testing'], ['testing', 'test_snipeit'], ['testing', ''],
+            ['testing', "snipeit_test\n"], ['production', 'snipeit_test'], ['local', 'snipeit_test_1']] as [$environment, $database]) {
+            try {
+                self::refuseUnlessForTests($environment, $database);
+            } catch (\RuntimeException $e) {
+                $this->assertStringStartsWith('Refusing', $e->getMessage());
+
+                continue;
+            }
+            $this->fail("Allowed $database in $environment");
+        }
     }
 
     private function undoMigration(): void
