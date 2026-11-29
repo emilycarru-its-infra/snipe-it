@@ -9,15 +9,18 @@ use App\Models\OrderInvoice;
  * It can only ever stop a send or an approval, never allow one: the person
  * who records a payment can also be the one who approves.
  *
- * This is the only place that decides. If accounts payable normally enters an
- * invoice before our OK, this is what changes: let that evidence be Clear.
+ * This is the only place that decides. Accounts payable can enter an invoice
+ * before or after our OK. The order does not matter, so doing that is Clear.
  */
 enum AccountsPayableState
 {
-    /** Nothing recorded, so the other checks decide. */
+    /**
+     * Nothing recorded, or only that it was entered, is on hold or has a
+     * voucher number. The other checks decide, and this replaces none of them.
+     */
     case Clear;
 
-    /** Something is recorded that says nothing about payment. Held for a person. */
+    /** Something that could be about payment but does not prove it. Held for a person. */
     case Unsettled;
 
     /**
@@ -32,9 +35,10 @@ enum AccountsPayableState
             in_array($invoice->ap_status, ['scheduled', 'paid', 'partially_paid', 'voided'], true),
             $invoice->ap_paid_at !== null,
             (float) $invoice->ap_paid_amount > 0 => self::Settled,
-            // Entered, on hold, a status we do not know, or only a voucher,
-            // payment method or reference.
-            $invoice->hasPaymentRecord(),
+            // A status we do not know, a zero or negative amount, or a payment
+            // method or reference, whatever else is recorded.
+            ! in_array((string) $invoice->ap_status, ['', 'entered', 'on_hold'], true),
+            $invoice->ap_paid_amount !== null,
             filled($invoice->ap_payment_method),
             filled($invoice->ap_payment_reference) => self::Unsettled,
             default => self::Clear,

@@ -709,7 +709,7 @@ return [
     'okp_reason_purchase_leased_asset' => 'Payment held: device :tag has a lessor or is on a lease contract, so it cannot be paid for as a purchase.',
     'okp_reason_other_flow' => 'Payment held: this invoice, or another with the same vendor and number, was already handled for another payer (accounts payable or a different lessor). Reconcile it by hand; changing the order cannot release it.',
     'okp_reason_payer_unclear' => 'Payment held: this invoice, or another with the same vendor and number, was already handled, and either its order does not clearly show who pays it or there is no proof of which lessor it was for. Check its account and lease schedule, and reconcile it by hand.',
-    'okp_reason_ap_unsettled' => 'Payment held: Accounts payable already has a record of this invoice that does not show whether it was paid. Check with them before anything else is sent.',
+    'okp_reason_ap_unsettled' => 'Payment held: Accounts payable already has payment details or a status for this invoice that do not show whether it was paid. Check with them before anything else is sent.',
     'okp_reason_ap_settled' => 'Accounts payable already has this invoice as paid, scheduled or voided. Their record stands, so nothing is sent and there is nothing to approve here.',
     'okp_reason_edited' => 'Something it was checked against changed after it was approved, so the approval was taken back. Check it and approve it again.',
     'okp_reason_purchase_dated' => 'Approving this purchase is what lets it be paid, so it cannot be given a date. Leave the date out.',

@@ -43,6 +43,8 @@
     "accounts_payable_unknown_status",
     "accounts_payable_voucher_only",
     "accounts_payable_payment_reference",
+    "accounts_payable_entered_with_method",
+    "accounts_payable_zero_amount",
     "accounts_payable_payment_method",
     "accounts_payable_scheduled",
     "accounts_payable_voided",
@@ -63,5 +65,11 @@
     "lessor_recipient",
     "no_recipient",
     "unknown_delivery"
+  ],
+  "purchase_scenarios_that_send": [
+    "current",
+    "accounts_payable_entered",
+    "accounts_payable_on_hold",
+    "accounts_payable_voucher_only"
   ]
 }
