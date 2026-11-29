@@ -44,6 +44,7 @@
         @foreach (\App\Services\Deployments\DecommissionLane::FLOWS as $flowKey)
             <li @class(['active' => $flow === $flowKey])><a href="{{ route('deployments.decommissioning.flow', ['flow' => $flowKey] + request()->only('fiscal_year')) }}">{{ trans('admin/deployments/general.decom_bucket_'.$flowKey) }}</a></li>
         @endforeach
+        <li><a href="{{ route('disposal-runs.index') }}"><i class="fas fa-truck" aria-hidden="true"></i> {{ trans('admin/deployments/general.disposal_title') }}</a></li>
     </ul>
     <form method="get" style="margin:0;">
         <select name="fiscal_year" class="form-control" style="width:auto; font-weight:700;" onchange="this.form.submit()">

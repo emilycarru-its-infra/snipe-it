@@ -110,6 +110,8 @@ class Preferences
             'status.funded_replacement' => ['group' => 'status', 'type' => 'status_labels', 'default' => ['Active (Replace)']],
             'leasing.buyout_completed_status' => ['group' => 'status', 'type' => 'status_label', 'default' => 'Purchased', 'config' => 'leasing.buyout_completed_status'],
             'leasing.pickup_completed_status' => ['group' => 'status', 'type' => 'status_label', 'default' => 'Returned Lease End', 'config' => 'leasing.pickup_completed_status'],
+            'disposal.recycled_status' => ['group' => 'status', 'type' => 'status_label', 'default' => 'Recycled'],
+            'disposal.donated_status' => ['group' => 'status', 'type' => 'status_label', 'default' => 'Donated'],
             'forms.purchase_auto_create.lease_end_status_labels' => ['group' => 'status', 'type' => 'status_labels', 'default' => [], 'config' => 'forms.purchase_auto_create.lease_end_status_labels'],
         ] + self::batchTwo();
     }

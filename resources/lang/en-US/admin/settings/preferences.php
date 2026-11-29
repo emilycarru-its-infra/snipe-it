@@ -115,6 +115,14 @@ return [
             'label' => 'Buyout completed',
             'help' => 'Archived status a device moves to when its buyout completes. Defaults to the BUYOUT_COMPLETED_STATUS environment value.',
         ],
+        'disposal.recycled_status' => [
+            'label' => 'Recycling picked up',
+            'help' => 'Archived status a device moves to when its recycling pickup is recorded.',
+        ],
+        'disposal.donated_status' => [
+            'label' => 'Donation picked up',
+            'help' => 'Archived status a device moves to when its donation pickup is recorded.',
+        ],
         'leasing.pickup_completed_status' => [
             'label' => 'Lease return picked up',
             'help' => 'Archived status a device moves to when the lessor picks it up. Defaults to the LEASING_PICKUP_COMPLETED_STATUS environment value.',

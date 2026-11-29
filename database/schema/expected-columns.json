@@ -696,6 +696,28 @@
         "name",
         "updated_at"
     ],
+    "disposal_run_assets": [
+        "asset_id",
+        "created_at",
+        "disposal_run_id",
+        "id",
+        "picked_up",
+        "updated_at"
+    ],
+    "disposal_runs": [
+        "collector",
+        "created_at",
+        "created_by",
+        "id",
+        "notes",
+        "picked_up_at",
+        "picked_up_by",
+        "reference",
+        "scheduled_date",
+        "scheduled_window",
+        "status",
+        "updated_at"
+    ],
     "email_log_links": [
         "email_log_id",
         "id",
