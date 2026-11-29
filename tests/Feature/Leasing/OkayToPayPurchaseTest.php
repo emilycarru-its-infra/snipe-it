@@ -1577,13 +1577,14 @@ class OkayToPayPurchaseTest extends TestCase
 
     /** @param  array<string, mixed>  $facts */
     #[DataProvider('settledApEvidence')]
-    public function test_a_settled_invoice_never_qualifies(array $facts): void
+    public function test_a_settled_invoice_is_held_and_never_sent(array $facts): void
     {
         $invoice = $this->accept($this->ingest($this->order()));
         $this->setRow($invoice, $facts);
 
-        $this->assertFalse(app(OkayToPay::class)->applies($invoice->fresh()));
         $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        $this->assertStringContainsString('nothing to approve here', implode(' ', $invoice->okp_reasons));
         Mail::assertNothingSent();
     }
 
@@ -1664,7 +1665,7 @@ class OkayToPayPurchaseTest extends TestCase
     {
         return self::badPurchaseOrders() + [
             'entered by AP' => ['entered', 'Accounts payable already has'],
-            'paid by AP' => ['paid', 'changed'],
+            'paid by AP' => ['paid', 'nothing to approve here'],
         ];
     }
 
@@ -1912,10 +1913,10 @@ class OkayToPayPurchaseTest extends TestCase
     }
 
     /** A matching purchase nobody has considered, so its OK to pay status is null. */
-    private function unconsidered(array $facts = [], ?Order $order = null): OrderInvoice
+    private function unconsidered(array $facts = [], ?Order $order = null, string $number = 'INV-BUY-1'): OrderInvoice
     {
         config(['leasing.purchase_okp_mode' => 'off']);
-        $invoice = $this->ingest($order ?? $this->order());
+        $invoice = $this->ingest($order ?? $this->order(), $number);
         config(['leasing.purchase_okp_mode' => 'auto']);
         $this->assertNull($invoice->okp_status);
         if ($facts) {
@@ -1925,141 +1926,312 @@ class OkayToPayPurchaseTest extends TestCase
         return $invoice->refresh();
     }
 
-    private function assertRefusedByQueueAndApi(OrderInvoice $invoice, ?string $approvedAt = null): void
+    private function assertRefusedByQueueAndApi(OrderInvoice $invoice, ?string $approvedAt = null, ?string $reason = null, ?User $actor = null): void
     {
-        $actor = User::factory()->superuser()->create();
+        $actor ??= User::factory()->superuser()->create();
+        $before = $invoice->fresh()->only(['approval_status', 'approved_at', 'approved_by', 'okp_status']);
+
         $this->actingAs($actor, 'web')
             ->patch(route('reports.procurement.invoice-approval.update', $invoice->id), ['approval_status' => 'approved'])
             ->assertSessionHasErrors('approval_status');
-        $this->assertSame('pending', $invoice->refresh()->approval_status);
+        $this->assertEquals($before, $invoice->fresh()->only(array_keys($before)));
 
-        $this->actingAsForApi($actor)
+        $response = $this->actingAsForApi($actor)
             ->patchJson(route('api.order-invoices.approval', $invoice->id), array_filter([
                 'approval_status' => 'approved', 'approved_at' => $approvedAt,
             ]))
             ->assertStatus(422);
-        $this->assertSame('pending', $invoice->refresh()->approval_status);
-        $this->assertNull($invoice->approved_at);
+        if ($reason) {
+            $this->assertStringContainsString($reason, implode(' ', $response->json('messages.approval_status') ?? []));
+        }
+        $this->assertEquals($before, $invoice->fresh()->only(array_keys($before)));
         Mail::assertNothingSent();
     }
 
-    /** @return array<string, array{array<string, mixed>}> */
-    public static function evidenceThatProvesNoPayment(): array
+    private function inState(string $state): OrderInvoice
     {
-        return self::unsettledApEvidence() + [
-            'scheduled' => [['ap_status' => 'scheduled']],
-            'scheduled with a reference' => [['ap_status' => 'scheduled', 'ap_payment_reference' => 'R-1']],
-            'voided' => [['ap_status' => 'voided']],
-            'voided with a paid date' => [['ap_status' => 'voided', 'ap_paid_at' => '2026-09-12']],
-            'voided with an amount' => [['ap_status' => 'voided', 'ap_paid_amount' => 105]],
-            'on hold with a paid date' => [['ap_status' => 'on_hold', 'ap_paid_at' => '2026-09-12']],
-            'entered with an amount' => [['ap_status' => 'entered', 'ap_paid_amount' => 105]],
-            'scheduled with a paid date' => [['ap_status' => 'scheduled', 'ap_paid_at' => '2026-09-12']],
-            'unknown status with a paid date' => [['ap_status' => 'something_else', 'ap_paid_at' => '2026-09-12']],
-            'paid with a zero amount' => [['ap_status' => 'paid', 'ap_paid_amount' => 0]],
-            'paid date with a negative amount' => [['ap_paid_at' => '2026-09-12', 'ap_paid_amount' => -1]],
-            'paid date in the future' => [['ap_paid_at' => '2999-01-01']],
-        ];
-    }
+        if ($state === 'null') {
+            return $this->unconsidered();
+        }
 
-    /** @param  array<string, mixed>  $facts */
-    #[DataProvider('evidenceThatProvesNoPayment')]
-    public function test_evidence_that_proves_no_payment_never_skips_the_approval_checks(array $facts): void
-    {
-        $this->travelTo('2026-10-01 12:00:00');
-
-        $this->assertRefusedByQueueAndApi($this->unconsidered($facts), '2026-09-12');
-    }
-
-    /** @return array<string, array{array<string, mixed>}> */
-    public static function proofOfPayment(): array
-    {
-        return [
-            'paid' => [['ap_status' => 'paid']],
-            'partially paid' => [['ap_status' => 'partially_paid']],
-            'paid date' => [['ap_paid_at' => '2026-09-12']],
-            'paid amount' => [['ap_paid_amount' => 105]],
-            'everything' => [['ap_status' => 'paid', 'ap_paid_at' => '2026-09-12', 'ap_paid_amount' => 105,
-                'ap_voucher_number' => 'V-1', 'ap_payment_method' => 'EFT', 'ap_payment_reference' => 'R-1']],
-        ];
-    }
-
-    /** @param  array<string, mixed>  $facts */
-    #[DataProvider('proofOfPayment')]
-    public function test_a_proven_payment_can_only_be_recorded_with_its_date(array $facts): void
-    {
-        $this->travelTo('2026-10-01 12:00:00');
-        $invoice = $this->unconsidered($facts);
-        // Without a date, and dated before the invoice.
-        $this->assertRefusedByQueueAndApi($invoice);
-        $this->assertRefusedByQueueAndApi($invoice, '2026-09-01');
-        $this->assertRefusedByQueueAndApi($invoice, '2026-10-02');
-
-        $this->actingAsForApi(User::factory()->superuser()->create())
-            ->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved', 'approved_at' => '2026-09-12'])
-            ->assertOk()->assertJsonPath('status', 'success');
-        $this->assertSame('2026-09-12', $invoice->refresh()->approved_at->toDateString());
-
-        // It stays blocked even if the payment is later taken off.
-        $this->setRow($invoice, ['ap_status' => null, 'ap_paid_at' => null, 'ap_paid_amount' => null, 'ap_voucher_number' => null,
-            'ap_payment_method' => null, 'ap_payment_reference' => null]);
-        app(OkayToPay::class)->consider($invoice->refresh());
-        $this->assertSame(0, $this->dispatchDue());
-        $this->assertFalse(app(OkayToPay::class)->send($invoice->refresh()));
-        $this->assertTrue(OkayToPayHistory::blocked($invoice));
-        Mail::assertNothingSent();
-    }
-
-    /** @return array<string, array{bool}> */
-    public static function consideredStates(): array
-    {
-        return ['held' => [false], 'queued' => [true]];
-    }
-
-    #[DataProvider('consideredStates')]
-    public function test_recording_a_payment_takes_a_waiting_invoice_out_for_good(bool $queued): void
-    {
-        $this->travelTo('2026-10-01 12:00:00');
         $invoice = $this->ingest($this->order());
-        if ($queued) {
+        if ($state !== 'held') {
             $this->accept($invoice);
         }
-        $this->setRow($invoice, ['ap_status' => 'paid', 'ap_paid_at' => '2026-09-12']);
-        $actor = User::factory()->superuser()->create();
-        $this->actingAs($actor);
-        app(InvoiceApproval::class)->apply($invoice->refresh(), $actor, ['approval_status' => 'approved'], Carbon::parse('2026-09-12'));
+        if ($state === 'disputed') {
+            $actor = User::factory()->superuser()->create();
+            $this->actingAs($actor);
+            app(InvoiceApproval::class)->apply($invoice->refresh(), $actor, ['approval_status' => 'disputed']);
+        }
 
-        $this->setRow($invoice, ['ap_status' => null, 'ap_paid_at' => null]);
+        return $invoice->refresh();
+    }
+
+    /** @return array<string, array{string, array<string, mixed>, string}> */
+    public static function selfRecordedPayments(): array
+    {
+        $settled = [
+            'paid' => ['status' => 'paid'],
+            'partially paid' => ['status' => 'partially_paid', 'paid_at' => '2026-09-12', 'paid_amount' => 10],
+            'scheduled' => ['status' => 'scheduled'],
+            'voided' => ['status' => 'voided'],
+            'paid date' => ['paid_at' => '2026-09-12'],
+            'paid amount' => ['paid_amount' => 105],
+            'voided with a date' => ['status' => 'voided', 'paid_at' => '2026-09-12'],
+            'on hold with a date' => ['status' => 'on_hold', 'paid_at' => '2026-09-12'],
+            'paid with no amount' => ['status' => 'paid', 'paid_amount' => 0],
+            'everything' => ['status' => 'paid', 'paid_at' => '2026-09-12', 'paid_amount' => 105,
+                'voucher_number' => 'V-1', 'payment_method' => 'EFT', 'payment_reference' => 'R-1'],
+        ];
+        $unsettled = [
+            'entered' => ['status' => 'entered'],
+            'on hold' => ['status' => 'on_hold'],
+            'voucher' => ['voucher_number' => 'V-1'],
+            'method' => ['payment_method' => 'EFT'],
+            'reference' => ['payment_reference' => 'R-1'],
+            'negative amount' => ['paid_amount' => -1],
+        ];
+
+        $cases = [];
+        foreach (['null', 'held', 'queued', 'disputed'] as $state) {
+            foreach ($settled as $name => $payment) {
+                $cases["$state, $name"] = [$state, $payment, 'nothing to approve here'];
+            }
+            foreach ($unsettled as $name => $payment) {
+                $cases["$state, $name"] = [$state, $payment, 'Accounts payable already has'];
+            }
+        }
+
+        return $cases;
+    }
+
+    /** @param  array<string, mixed>  $payment */
+    #[DataProvider('selfRecordedPayments')]
+    public function test_one_person_cannot_record_a_payment_and_then_approve_on_it(string $state, array $payment, string $reason): void
+    {
+        $this->travelTo('2026-10-01 12:00:00');
+        $invoice = $this->inState($state);
+        $before = $invoice->only(['approval_status', 'approved_at', 'approved_by', 'okp_status', 'okp_reasons', 'okp_send_after']);
+        $actor = User::factory()->create(['permissions' => json_encode(['procurement.view' => '1', 'procurement.edit' => '1'])]);
+
+        $this->actingAsForApi($actor)
+            ->patchJson(route('api.order-invoices.payment', $invoice->id), $payment)
+            ->assertOk()->assertJsonPath('status', 'success');
+        $this->assertEquals($before, $invoice->refresh()->only(array_keys($before)));
+
+        $this->assertRefusedByQueueAndApi($invoice, null, $reason, $actor);
+        $this->assertRefusedByQueueAndApi($invoice, '2026-09-12', $reason, $actor);
         $this->assertSame(0, $this->dispatchDue());
-        $this->assertSame('approved', $invoice->refresh()->approval_status);
-        $this->assertNull($invoice->okp_status);
-        $this->assertTrue(OkayToPayHistory::blocked($invoice));
-        $this->assertSame([OkayToPayFlow::PURCHASE], OkayToPayFlowRecord::pluck('flow')->all());
         Mail::assertNothingSent();
     }
 
-    public function test_a_proven_payment_never_skips_a_claim_or_another_payer(): void
+    /** @return array<string, array{string}> */
+    public static function claimsElsewhere(): array
     {
-        $this->travelTo('2026-10-01 12:00:00');
-        $paid = ['ap_status' => 'paid', 'ap_paid_at' => '2026-09-12'];
-        $claimed = $this->unconsidered($paid);
-        $this->claim($claimed->id, 'some-key');
-        $this->assertRefusedByQueueAndApi($claimed, '2026-09-12');
-
-        $repeated = $this->repeatedNumberAfter($claimed);
-        $this->setRow($repeated, $paid);
-        $this->assertRefusedByQueueAndApi($repeated, '2026-09-12');
+        return [
+            'the same number, row gone' => ['key'],
+            'another row with the number, under an old key' => ['row'],
+            'a deleted row that once had the number' => ['followed'],
+        ];
     }
 
-    private function repeatedNumberAfter(OrderInvoice $other): OrderInvoice
+    private function claimElsewhere(OrderInvoice $invoice, string $where): void
     {
-        $invoice = OrderInvoice::factory()->create([
-            'order_id' => $this->order(['order_number' => 'ORD-REPEAT', 'supplier_id' => $other->order->supplier_id])->id,
-            'invoice_number' => 'INV-REPEAT', 'invoice_date' => '2026-09-10', 'approval_status' => 'pending', 'okp_status' => null,
-        ]);
-        OkayToPayFlow::add(999999, OkayToPayHistory::identityKey($other->order->supplier_id, 'INV-REPEAT'), OkayToPayFlow::LEASE, 1);
+        $key = OkayToPayHistory::identityKey($invoice->order->supplier_id, $invoice->invoice_number);
+        $id = 999999;
 
-        return $invoice;
+        if ($where === 'row') {
+            $id = OrderInvoice::factory()->create([
+                'order_id' => Order::factory()->create(['order_number' => 'ORD-TWIN', 'supplier_id' => $invoice->order->supplier_id])->id,
+                'invoice_number' => ' '.strtolower($invoice->invoice_number).' ', 'approval_status' => 'pending', 'okp_status' => null,
+            ])->id;
+        } elseif ($where === 'followed') {
+            OkayToPayFlow::add($id, $key, OkayToPayFlow::PURCHASE, 0);
+        }
+
+        // Saved with its payer, so only the claim itself can be what stops it.
+        DB::table('okay_to_pay_deliveries')->insert([
+            'invoice_id' => $id, 'invoice_key' => $where === 'key' ? $key : 'old-key', 'flow' => OkayToPayFlow::PURCHASE, 'lessor_id' => 0,
+            'acceptance_id' => 999999, 'fingerprint' => str_repeat('0', 64), 'status' => 'uncertain', 'recipients' => '', 'cc' => '',
+            'payload' => '{}', 'payload_digest' => '', 'routing_digest' => '', 'claimed_at' => now(),
+        ]);
+    }
+
+    #[DataProvider('claimsElsewhere')]
+    public function test_a_claim_anywhere_with_the_same_identity_stops_every_step(string $where): void
+    {
+        $reserved = 'A delivery attempt has already been reserved';
+        $invoice = $this->ingest($this->order());
+        $this->claimElsewhere($invoice, $where);
+
+        try {
+            $this->accept($invoice->refresh());
+            $this->fail('A claim elsewhere must stop acceptance');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString($reserved, implode(' ', $e->errors()['decision']));
+        }
+        $this->assertRefusedByQueueAndApi($invoice, null, $reserved);
+        $this->setRow($invoice, ['okp_status' => null]);
+        $this->assertRefusedByQueueAndApi($invoice, null, $reserved);
+    }
+
+    #[DataProvider('claimsElsewhere')]
+    public function test_a_claim_elsewhere_stops_a_queued_invoice_being_claimed(string $where): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        $this->claimElsewhere($invoice, $where);
+
+        $this->assertFalse(app(OkayToPay::class)->send($invoice->refresh()));
+        $this->assertStringContainsString('already been reserved', implode(' ', $invoice->refresh()->okp_reasons));
+        $this->assertFalse(OkayToPayDelivery::where('invoice_id', $invoice->id)->exists());
+        Mail::assertNothingSent();
+    }
+
+    /** @return array<string, array{string}> */
+    public static function claimsThatCanAppearLater(): array
+    {
+        return array_diff_key(self::claimsElsewhere(), ['the same number, row gone' => true]);
+    }
+
+    #[DataProvider('claimsThatCanAppearLater')]
+    public function test_a_claim_elsewhere_that_appears_after_ours_stops_the_handoff(string $where): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        OkayToPayDelivery::created(fn () => $this->claimElsewhere($invoice, $where));
+
+        try {
+            $this->assertSame(0, $this->dispatchDue());
+            Mail::assertNothingSent();
+            $delivery = OkayToPayDelivery::where('invoice_id', $invoice->id)->firstOrFail();
+            $this->assertSame('blocked', $delivery->status);
+            $this->assertStringContainsString('already been reserved', $delivery->error);
+        } finally {
+            OkayToPayDelivery::flushEventListeners();
+        }
+    }
+
+    public function test_approving_again_after_pending_gets_the_same_checks(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->accept($this->ingest($this->order()));
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        $approval = app(InvoiceApproval::class);
+        $approval->apply($invoice, $actor, ['approval_status' => 'approved']);
+        $approval->apply($invoice, $actor, ['approval_status' => 'pending']);
+
+        $this->breakPurchaseOrder($invoice, 'closed');
+        $this->assertRefusedByQueueAndApi($invoice, null, 'is not in force');
+    }
+
+    public function test_an_ordinary_approval_taken_back_is_not_exempt_once_purchases_are_on(): void
+    {
+        $invoice = $this->unconsidered();
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'pending']);
+
+        config(['leasing.purchase_okp_mode' => 'auto']);
+        $this->assertRefusedByQueueAndApi($invoice, null, 'historical approval');
+    }
+
+    public function test_a_sent_purchase_is_not_exempt_after_a_dispute(): void
+    {
+        $invoice = $this->accept($this->ingest($this->order()));
+        $this->assertSame(1, $this->dispatchDue());
+        $actor = User::factory()->superuser()->create();
+        $this->setRow($invoice, ['approved_at' => '2026-09-12 00:00:00', 'approved_by' => $actor->id, 'approval_status' => 'disputed']);
+        $this->actingAs($actor);
+
+        // The same signature, so the rule that protects it has nothing to refuse.
+        $this->expectException(ValidationException::class);
+        app(InvoiceApproval::class)->apply($invoice->refresh(), $actor, ['approval_status' => 'approved'], Carbon::parse('2026-09-12'));
+    }
+
+    /** @return array<string, array{string, mixed}> */
+    public static function invalidSettings(): array
+    {
+        return [
+            'mode' => ['mode', 'Auto'],
+            'mode with a space' => ['mode', 'off '],
+            'cutoff is not a date' => ['invoices_from', 'soon'],
+            'cutoff is not a real date' => ['invoices_from', '2026-02-31'],
+            'wait is not a number' => ['review_hours', 'soon'],
+            'wait is negative' => ['review_hours', '-1'],
+            'receipt mode' => ['acceptance_mode', 'maybe'],
+            'from address' => ['from_address', 'not an address'],
+        ];
+    }
+
+    #[DataProvider('invalidSettings')]
+    public function test_an_invalid_setting_holds_purchases_and_never_turns_the_checks_off(string $name, mixed $value): void
+    {
+        $ready = $this->accept($this->ingest($this->order()));
+        $waiting = $this->unconsidered(order: $this->order(['order_number' => 'ORD-BUY-2']), number: 'INV-BUY-2');
+        config(['leasing.purchase_okp_'.$name => $value]);
+
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $ready->refresh()->okp_status);
+        $this->assertStringContainsString('setting is not valid', implode(' ', $ready->okp_reasons));
+        $this->assertRefusedByQueueAndApi($waiting, null, 'setting is not valid');
+        $this->assertRefusedByQueueAndApi($ready, null, 'setting is not valid');
+    }
+
+    public function test_the_wait_is_read_as_it_was_set(): void
+    {
+        $name = 'PURCHASE_OKP_REVIEW_HOURS';
+        $_ENV[$name] = $_SERVER[$name] = 'soon';
+
+        try {
+            $this->assertSame('soon', (require config_path('leasing.php'))['purchase_okp_review_hours']);
+        } finally {
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+    }
+
+    public function test_an_invalid_lease_mode_still_means_off(): void
+    {
+        config(['leasing.okp_mode' => 'Auto']);
+
+        $this->assertSame('off', OkayToPayFlow::lease()->mode());
+        $this->assertNull($this->ingest($this->order(self::AS_LEASE))->okp_status);
+    }
+
+    public function test_a_dated_approval_never_releases_a_purchase(): void
+    {
+        $this->travelTo('2026-10-01 12:00:00');
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->accept($this->ingest($this->order()));
+
+        foreach (['2026-09-12', '2026-10-01'] as $date) {
+            $this->actingAsForApi(User::factory()->superuser()->create())
+                ->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved', 'approved_at' => $date])
+                ->assertStatus(422);
+        }
+        $this->assertSame('pending', $invoice->refresh()->approval_status);
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingSent();
+
+        // It was only the date that was refused.
+        $this->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved'])->assertOk();
+        $this->assertSame(1, $this->dispatchDue());
+    }
+
+    public function test_a_dated_approval_outside_the_purchase_flow_is_unchanged(): void
+    {
+        $this->travelTo('2026-10-01 12:00:00');
+        $lease = $this->accept($this->ingest($this->order(self::AS_LEASE)));
+        $off = $this->unconsidered(order: $this->order(['order_number' => 'ORD-BUY-2']), number: 'INV-BUY-2');
+        config(['leasing.purchase_okp_mode' => 'off']);
+        $this->actingAsForApi(User::factory()->superuser()->create());
+
+        foreach ([$lease, $off] as $invoice) {
+            $this->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved', 'approved_at' => '2026-09-12'])
+                ->assertOk();
+            $this->assertSame('2026-09-12', $invoice->refresh()->approved_at->toDateString());
+        }
     }
 
     /** @return array<string, array{array<string, mixed>}> */
@@ -2224,6 +2396,9 @@ class OkayToPayPurchaseTest extends TestCase
             'accounts_payable_payment_method' => $this->setRow($invoice, ['ap_payment_method' => 'EFT']),
             'accounts_payable_scheduled' => $this->setRow($invoice, ['ap_status' => 'scheduled']),
             'accounts_payable_voided' => $this->setRow($invoice, ['ap_status' => 'voided']),
+            'accounts_payable_partially_paid' => $this->setRow($invoice, ['ap_status' => 'partially_paid', 'ap_paid_amount' => 1]),
+            'claimed_on_another_row' => $this->claimElsewhere($invoice, 'row'),
+            'invalid_setting' => config(['leasing.purchase_okp_mode' => 'Auto']),
             'accounts_payable_conflicting' => $this->setRow($invoice, ['ap_status' => 'voided', 'ap_paid_at' => '2026-09-12']),
             'purchase_order_closed' => $this->breakPurchaseOrder($invoice, 'closed'),
             'purchase_order_blank_status' => $this->breakPurchaseOrder($invoice, 'blank status'),

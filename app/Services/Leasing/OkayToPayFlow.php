@@ -3,6 +3,7 @@
 namespace App\Services\Leasing;
 
 use App\Models\EmailTemplate;
+use App\Models\OkayToPayDelivery;
 use App\Models\OkayToPayFlowRecord;
 use App\Models\Order;
 use App\Models\OrderInvoice;
@@ -10,6 +11,7 @@ use App\Models\PurchaseOrder;
 use App\Models\Supplier;
 use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -204,6 +206,23 @@ final class OkayToPayFlow
     }
 
     /**
+     * Every claim that could be for this invoice: on any row that has its
+     * vendor and number, or that a record ties to them, and under any key
+     * those have had. The one check for approval, acceptance, claiming and
+     * handing off a purchase.
+     *
+     * @return Collection<int, OkayToPayDelivery>
+     */
+    public static function claims(OrderInvoice $invoice): Collection
+    {
+        [$ids, $key] = self::identityOf($invoice);
+        $ids = self::records($invoice)->pluck('invoice_id')->merge($ids)->unique()->values()->all();
+        $keys = OkayToPayFlowRecord::whereIn('invoice_id', $ids)->pluck('invoice_key')->push($key)->filter()->unique()->values()->all();
+
+        return OkayToPayDelivery::whereIn('invoice_id', $ids)->orWhereIn('invoice_key', $keys)->get();
+    }
+
+    /**
      * The invoices that have this one's vendor and number now, itself
      * included, and the key both are stored under (null if either is missing).
      *
@@ -260,11 +279,54 @@ final class OkayToPayFlow
         return EmailTemplate::optionFor($this->key, $name, config($this->config.$name));
     }
 
+    /**
+     * "off", "review" or "auto". A purchase mode that is none of these is
+     * "invalid", which holds purchases: reading it as off would turn their
+     * checks off too.
+     */
     public function mode(): string
     {
         $mode = (string) $this->setting('mode');
 
-        return in_array($mode, ['review', 'auto'], true) ? $mode : 'off';
+        return match (true) {
+            in_array($mode, ['review', 'auto'], true) => $mode,
+            $this->forPurchases() && ! in_array($mode, ['', 'off'], true) => 'invalid',
+            default => 'off',
+        };
+    }
+
+    /** Whether a cutoff is set at all, readable or not. */
+    public function hasCutoff(): bool
+    {
+        return trim((string) $this->setting('invoices_from')) !== '';
+    }
+
+    /** The first day covered, or null if none is set or it is not a real date. */
+    public function cutoff(): ?Carbon
+    {
+        $from = (string) $this->setting('invoices_from');
+
+        return preg_match('/^(\d{4})-(\d{2})-(\d{2})\z/', $from, $part) && checkdate((int) $part[2], (int) $part[3], (int) $part[1])
+            ? Carbon::parse($from)->startOfDay()
+            : null;
+    }
+
+    /**
+     * The settings that are set to something they cannot mean.
+     *
+     * @return array<int, string>
+     */
+    public function invalidSettings(): array
+    {
+        $from = (string) $this->setting('from_address');
+
+        return array_keys(array_filter([
+            'mode' => $this->mode() === 'invalid',
+            'invoices_from' => $this->hasCutoff() && $this->cutoff() === null,
+            'review_hours' => ! preg_match('/^\d{1,4}\z/', (string) $this->setting('review_hours')),
+            'acceptance_mode' => ! in_array($this->setting('acceptance_mode'), ['explicit', 'inventory'], true),
+            'from_address' => $from !== '' && filter_var($from, FILTER_VALIDATE_EMAIL) === false,
+        ]));
     }
 
     public function groupsByOrder(): bool

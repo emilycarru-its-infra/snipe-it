@@ -154,20 +154,23 @@ class OkayToPay
     {
         $order = $invoice->order;
         $flow = OkayToPayFlow::for($invoice);
+
+        // Only whether its settings cover this purchase. Nothing that has
+        // happened to it, such as accounts payable paying it, takes it out:
+        // that would also take its approval out of the checks. Those are for
+        // mismatches() to hold. Neither does a missing date or a cutoff that
+        // cannot be read, since it may not be from before the cutoff.
+        if ($flow->forPurchases()) {
+            return $flow->mode() !== 'off'
+                && $flow->hasCutoff()
+                && ! $invoice->isAdjustment()
+                && ! ($invoice->invoice_date && $flow->cutoff() && $invoice->invoice_date->lt($flow->cutoff()));
+        }
+
         $from = (string) $flow->setting('invoices_from');
 
         if ($from === '' || ! $invoice->invoice_date || $invoice->invoice_date->lt(Carbon::parse($from)->startOfDay())) {
             return false;
-        }
-
-        // Ordinary approval of a purchase invoice must not change until this
-        // is switched on. One accounts payable has settled has nothing left
-        // to authorize. One with nobody to tell, or that accounts payable has
-        // started on, is held by mismatches().
-        if ($flow->forPurchases()) {
-            return $flow->mode() !== 'off'
-                && ! $invoice->isAdjustment()
-                && AccountsPayableState::of($invoice)->canStillSend();
         }
 
         // Another lessor's lease is not ours to sign off to this one. A
@@ -188,38 +191,13 @@ class OkayToPay
     }
 
     /**
-     * Whether approving this invoice by hand must pass the same checks as
-     * sending it. For a purchase this is not whether it can still be sent:
-     * one that never can, such as one already scheduled for payment, needs
-     * the checks just as much. One with no date cannot be shown to be from
-     * before the cutoff, so it does too.
-     */
-    public function guardsApproval(OrderInvoice $invoice): bool
-    {
-        return $invoice->okp_status !== null
-            || $this->inPurchaseScope($invoice)
-            || $this->applies($invoice);
-    }
-
-    /** A purchase that its own settings cover, whatever has happened to it. */
-    public function inPurchaseScope(OrderInvoice $invoice): bool
-    {
-        $flow = OkayToPayFlow::for($invoice);
-        $from = $flow->forPurchases() ? (string) $flow->setting('invoices_from') : '';
-
-        return $from !== ''
-            && $flow->mode() !== 'off'
-            && ! $invoice->isAdjustment()
-            && ! $invoice->invoice_date?->lt(Carbon::parse($from)->startOfDay());
-    }
-
-    /**
      * Everything that stops the invoice going out on its own. Empty means it
-     * matches its order.
+     * matches its order. At handoff, pass the claim being handed off, so that
+     * it alone is not taken for an earlier one.
      *
      * @return array<int, string>
      */
-    public function mismatches(OrderInvoice $invoice, bool $requireAcceptance = true): array
+    public function mismatches(OrderInvoice $invoice, bool $requireAcceptance = true, ?OkayToPayDelivery $claim = null): array
     {
         $invoice->refresh()->load(['order.purchaseOrder', 'purchaseOrder', 'items.item']);
         $reasons = $requireAcceptance ? app(OkayToPayAcceptance::class)->reasons($invoice) : [];
@@ -247,7 +225,7 @@ class OkayToPay
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_other_flow');
         }
         $reasons = array_merge($reasons, $flow->forPurchases()
-            ? $this->purchaseMismatches($invoice)
+            ? $this->purchaseMismatches($invoice, $claim)
             : $this->leaseMismatches($order));
 
         if (! $order->supplier_id || blank($invoice->invoice_number)) {
@@ -353,14 +331,17 @@ class OkayToPay
      * Purchase only: there must be someone to tell, and a purchase order
      * record, since accounts payable works by its number and the vendor's
      * order number is no substitute. Sending approves the invoice, so it
-     * meets the same conflict check as an approval by hand. An invoice number
-     * already claimed on another row is never claimed again.
+     * meets the same conflict check as an approval by hand. Nothing already
+     * claimed under any of its identities is claimed again.
      *
      * @return array<int, string>
      */
-    private function purchaseMismatches(OrderInvoice $invoice): array
+    private function purchaseMismatches(OrderInvoice $invoice, ?OkayToPayDelivery $claim): array
     {
-        $reasons = [];
+        $reasons = array_map(
+            fn (string $setting) => trans('admin/purchase-orders/general.okp_reason_invalid_setting', ['setting' => $setting]),
+            OkayToPayFlow::purchase()->invalidSettings(),
+        );
 
         if ($conflict = OkayToPayFlow::approvalConflict($invoice)) {
             $reasons[] = $conflict;
@@ -376,8 +357,7 @@ class OkayToPay
 
         $reasons = array_merge($reasons, $this->unknownPurchaseValues($invoice), $this->purchaseOrderMismatches($invoice));
 
-        $key = OkayToPayHistory::identityKey($invoice->order?->supplier_id, $invoice->invoice_number);
-        if ($key && OkayToPayDelivery::where('invoice_key', $key)->where('invoice_id', '!=', $invoice->id)->exists()) {
+        if (OkayToPayFlow::claims($invoice)->contains(fn (OkayToPayDelivery $other) => $other->id !== $claim?->id)) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_delivery_reserved');
         }
 
@@ -493,6 +473,14 @@ class OkayToPay
 
             if ($invoice->approval_status === 'disputed') {
                 $this->hold($invoice, [trans('admin/purchase-orders/general.okp_reason_disputed')]);
+                $counts['held']++;
+
+                continue;
+            }
+
+            // Shown as held at once, not left queued for a send that cannot come.
+            if ($flow->forPurchases() && $flow->invalidSettings() !== []) {
+                $this->hold($invoice, $this->mismatches($invoice));
                 $counts['held']++;
 
                 continue;
@@ -758,7 +746,7 @@ class OkayToPay
         Preferences::flush();
         SupplierAccounts::flush();
         app(LessorGuard::class)->forgetPrefixes();
-        $reasons = $this->mismatches($checked);
+        $reasons = $this->mismatches($checked, claim: $delivery);
         $flow = OkayToPayFlow::for($checked);
         if ($delivery->flow !== $flow->key || $delivery->lessor_id !== $flow->lessorIdFor($checked)) {
             $reasons[] = trans('admin/purchase-orders/general.okp_reason_other_flow');
