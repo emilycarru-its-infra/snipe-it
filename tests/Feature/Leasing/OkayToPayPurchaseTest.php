@@ -32,6 +32,7 @@ use App\Services\Leasing\OkayToPayFlowEvidence;
 use App\Services\Leasing\OkayToPayHistory;
 use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
+use App\Services\Teams\TeamsNotifier;
 use Illuminate\Database\QueryException;
 use Illuminate\Mail\MailManager;
 use Illuminate\Support\Carbon;
@@ -700,7 +701,7 @@ class OkayToPayPurchaseTest extends TestCase
 
     public function test_an_invoice_in_neither_flow_is_still_approved_the_ordinary_way(): void
     {
-        $invoice = $this->ingest($this->order(['funding_account' => null]));
+        $invoice = $this->ingest($this->order(['funding_account' => 'made_up']));
         $actor = User::factory()->superuser()->create();
         $this->actingAs($actor);
 
@@ -2064,6 +2065,9 @@ class OkayToPayPurchaseTest extends TestCase
         $this->actingAs($actor, 'web')
             ->patch(route('reports.procurement.invoice-approval.update', $invoice->id), ['approval_status' => 'approved'])
             ->assertSessionHasErrors('approval_status');
+        if ($reason) {
+            $this->assertStringContainsString($reason, implode(' ', session('errors')->get('approval_status')));
+        }
         $this->assertEquals($before, $invoice->fresh()->only(array_keys($before)));
 
         $response = $this->actingAsForApi($actor)
@@ -2560,8 +2564,6 @@ class OkayToPayPurchaseTest extends TestCase
             'a lease' => [self::AS_LEASE, ['purchase_admin']],
             'a lease whose account is also on the purchase list' => [self::AS_LEASE, ['purchase_admin', 'lease_admin']],
             'a lease account with no schedule' => [['funding_account' => 'lease_admin'], ['purchase_admin']],
-            'a blank account' => [['funding_account' => null], ['purchase_admin']],
-            'a blank account on a schedule' => [['funding_account' => null, 'lease_schedule' => '700100-009'], ['purchase_admin']],
             'an unknown account' => [['funding_account' => 'made_up'], ['purchase_admin']],
         ];
     }
@@ -2655,7 +2657,10 @@ class OkayToPayPurchaseTest extends TestCase
         $this->assertFalse(app(OkayToPay::class)->coversPurchase($invoice->fresh()));
         $actor = User::factory()->superuser()->create();
         $this->actingAs($actor, 'web');
+        // With no account, only before purchases were turned on.
+        config(['leasing.purchase_okp_mode' => blank($invoice->fresh()->order->funding_account) ? 'off' : 'auto']);
         app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
+        config(['leasing.purchase_okp_mode' => 'auto']);
 
         return $invoice->fresh();
     }
@@ -2815,80 +2820,266 @@ class OkayToPayPurchaseTest extends TestCase
         Mail::fake();
     }
 
-    /** The one exception, until it is decided how blank accounts are treated. */
     #[DataProvider('blankFills')]
-    public function test_filling_in_a_blank_account_and_nothing_else_keeps_the_approval(string $how): void
+    public function test_filling_in_a_blank_account_takes_the_approval_back(string $how): void
     {
         $invoice = $this->approvedOutside(self::BLANK);
         $this->fillBlankAccount($invoice, $how);
+
         $this->assertTrue(app(OkayToPay::class)->coversPurchase($invoice->fresh()));
-        $this->assertSame('approved', $invoice->fresh()->approval_status);
-        $this->assertNeverSendable($invoice);
-
-        // It is covered from here on, so the exception is used up.
-        $invoice->fresh()->order->update(['quote_total' => 9000]);
         $this->assertReopened($invoice);
         $this->assertNeverSendable($invoice);
     }
 
-    #[DataProvider('blankFills')]
-    public function test_a_change_right_after_filling_in_a_blank_account_takes_the_approval_back(string $how): void
+    /** @return array<string, array{array<string, mixed>, array<string, mixed>}> */
+    public static function accountEdits(): array
     {
-        $invoice = $this->approvedOutside(self::BLANK);
-        $this->fillBlankAccount($invoice, $how);
-        $this->assertSame('approved', $invoice->fresh()->approval_status);
-
-        $invoice->fresh()->update(['invoice_date' => '2026-09-20']);
-        $this->assertReopened($invoice);
-        $this->assertNeverSendable($invoice);
-    }
-
-    public function test_a_nested_save_before_filling_in_a_blank_account_uses_up_the_exception(): void
-    {
-        $invoice = $this->approvedOutside(self::BLANK);
-        DB::transaction(function () use ($invoice) {
-            DB::transaction(fn () => $invoice->fresh()->items()->first()->forceFill(['unit_cost' => 90])->saveQuietly());
-            DB::transaction(fn () => $invoice->fresh()->order->update(['funding_account' => 'purchase_admin']));
-        });
-
-        $this->assertReopened($invoice);
-    }
-
-    public function test_one_transaction_does_not_affect_the_next(): void
-    {
-        $first = $this->approvedOutside(self::BLANK);
-        try {
-            DB::transaction(function () use ($first) {
-                $first->fresh()->update(['invoice_date' => '2026-09-20']);
-                throw new \RuntimeException('Rolled back');
-            });
-        } catch (\RuntimeException) {
-        }
-
-        $first->fresh()->order->update(['funding_account' => 'purchase_admin']);
-        $this->assertSame('approved', $first->fresh()->approval_status);
+        return [
+            'blank to a lease' => [self::BLANK, self::AS_LEASE],
+            'blank to unknown' => [self::BLANK, ['funding_account' => 'made_up']],
+            'a lease to null' => [self::AS_LEASE, ['funding_account' => null]],
+            'a lease to empty' => [self::AS_LEASE, ['funding_account' => '']],
+            'a lease to spaces' => [self::AS_LEASE, ['funding_account' => '   ']],
+            'unknown to blank' => [['funding_account' => 'made_up'], self::BLANK],
+            'a trailing space removed' => [['funding_account' => 'purchase_admin '], ['funding_account' => 'purchase_admin']],
+        ];
     }
 
     /**
-     * A known limit. Closing it means storing the facts each approval was
-     * given for. This is here so that a change to it is deliberate.
+     * @param  array<string, mixed>  $before
+     * @param  array<string, mixed>  $after
      */
-    public function test_separate_edits_made_while_the_account_is_blank_can_still_use_the_exception(): void
+    #[DataProvider('accountEdits')]
+    public function test_an_account_change_into_or_out_of_coverage_takes_the_approval_back(array $before, array $after): void
     {
-        $invoice = $this->approvedOutside(self::BLANK);
-        $invoice->fresh()->update(['invoice_date' => '2026-09-20']);
-        $invoice->fresh()->order->update(['funding_account' => 'purchase_admin']);
-        $this->assertSame('approved', $invoice->fresh()->approval_status);
+        $invoice = $this->approvedOutside($before);
+        $invoice->order->forceFill($after)->save();
+
+        $this->assertReopened($invoice);
         $this->assertNeverSendable($invoice);
     }
 
-    public function test_blanking_another_account_first_can_still_use_the_exception(): void
+    public function test_one_kind_of_blank_account_is_the_same_as_another(): void
+    {
+        $invoice = $this->approvedOutside(self::BLANK);
+        foreach (['', '   ', null] as $blank) {
+            $invoice->fresh()->order->forceFill(['funding_account' => $blank])->save();
+            $this->assertSame('approved', $invoice->fresh()->approval_status);
+        }
+    }
+
+    public function test_editing_while_the_account_is_blank_takes_the_approval_back_at_the_first_step(): void
+    {
+        $invoice = $this->approvedOutside(self::BLANK);
+        $invoice->fresh()->update(['invoice_date' => '2026-09-20']);
+        $this->assertReopened($invoice);
+        $this->assertStringContainsString('Set the account first', $this->refusal($invoice->fresh()));
+
+        $invoice->fresh()->order->update(['funding_account' => 'purchase_admin']);
+        $this->assertSame('pending', $invoice->fresh()->approval_status);
+        $this->assertNeverSendable($invoice);
+    }
+
+    public function test_blanking_another_account_takes_the_approval_back_at_the_first_step(): void
     {
         $invoice = $this->approvedOutside(self::AS_LEASE);
         $invoice->fresh()->order->update(self::BLANK);
+        $this->assertReopened($invoice);
+        $this->assertStringContainsString('Set the account first', $this->refusal($invoice->fresh()));
+
         $invoice->fresh()->order->update(['funding_account' => 'purchase_admin']);
-        $this->assertSame('approved', $invoice->fresh()->approval_status);
+        $this->assertSame('pending', $invoice->fresh()->approval_status);
         $this->assertNeverSendable($invoice);
+    }
+
+    /** Why it cannot be approved, or nothing if it was. */
+    private function refusal(OrderInvoice $invoice): string
+    {
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor, 'web');
+        try {
+            app(InvoiceApproval::class)->apply($invoice, $actor, ['approval_status' => 'approved']);
+        } catch (ValidationException $e) {
+            return implode(' ', $e->errors()['approval_status']);
+        }
+
+        return '';
+    }
+
+    /** @return array<string, array{?string, ?string}> */
+    public static function blankAccounts(): array
+    {
+        $cases = [];
+        foreach (['null' => null, 'empty' => '', 'spaces' => '   '] as $name => $account) {
+            $cases[$name] = [$account, null];
+            $cases["$name, on a schedule"] = [$account, '700100-009'];
+        }
+
+        return $cases;
+    }
+
+    private function blankInvoice(?string $account = null, ?string $schedule = null): OrderInvoice
+    {
+        $invoice = $this->unconsidered();
+        DB::table('orders')->where('id', $invoice->order_id)->update(['funding_account' => $account, 'lease_schedule' => $schedule]);
+
+        return $invoice->fresh();
+    }
+
+    #[DataProvider('blankAccounts')]
+    public function test_an_invoice_with_no_account_cannot_be_newly_approved(?string $account, ?string $schedule): void
+    {
+        $invoice = $this->blankInvoice($account, $schedule);
+        $before = $invoice->getAttributes();
+        $teams = $this->spy(TeamsNotifier::class);
+
+        $this->assertRefusedByQueueAndApi($invoice, null, 'Set the account first');
+        $this->assertRefusedByQueueAndApi($invoice, '2026-09-12', 'Set the account first');
+        $this->assertSame(0, $this->dispatchDue());
+
+        $this->assertEquals($before, $invoice->fresh()->getAttributes());
+        $this->assertFalse(app(OkayToPay::class)->coversPurchase($invoice->fresh()));
+        $this->assertSame(0, OkayToPayFlowRecord::count());
+        $this->assertSame(0, OkayToPayDelivery::count());
+        $this->assertSame(0, OkayToPayLegacySettlement::count());
+        $teams->shouldNotHaveReceived('send');
+        $teams->shouldNotHaveReceived('sendLater');
+        Mail::assertNothingSent();
+    }
+
+    /** @return array<string, array{array<string, mixed>, array<string, mixed>}> */
+    public static function stillNeedsAccount(): array
+    {
+        return [
+            'no date' => [['invoice_date' => null], []],
+            'on the cutoff' => [['invoice_date' => '2026-09-10'], []],
+            'regular, as a form saves it' => [['invoice_type' => 'regular'], []],
+            'invalid mode' => [[], ['leasing.purchase_okp_mode' => 'sometimes']],
+            'unreadable cutoff' => [['invoice_date' => '2020-01-01'], ['leasing.purchase_okp_invoices_from' => 'soon']],
+            'review mode' => [[], ['leasing.purchase_okp_mode' => 'review']],
+            'leases off' => [[], ['leasing.okp_mode' => 'off']],
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $facts
+     * @param  array<string, mixed>  $config
+     */
+    #[DataProvider('stillNeedsAccount')]
+    public function test_nothing_unreadable_or_missing_avoids_needing_an_account(array $facts, array $config): void
+    {
+        $invoice = $this->blankInvoice();
+        $this->setRow($invoice, $facts + ['notes' => null]);
+        config($config);
+
+        $this->assertRefusedByQueueAndApi($invoice->fresh(), null, 'Set the account first');
+    }
+
+    /** @return array<string, array{array<string, mixed>, array<string, mixed>}> */
+    public static function needsNoAccount(): array
+    {
+        return [
+            'an adjustment' => [['invoice_type' => 'credit'], []],
+            'before the cutoff' => [['invoice_date' => '2026-09-09'], []],
+            'purchases off' => [[], ['leasing.purchase_okp_mode' => 'off']],
+            'no cutoff' => [[], ['leasing.purchase_okp_invoices_from' => '']],
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $facts
+     * @param  array<string, mixed>  $config
+     */
+    #[DataProvider('needsNoAccount')]
+    public function test_an_excluded_invoice_with_no_account_is_approved_and_edited_as_before(array $facts, array $config): void
+    {
+        foreach (['queue', 'api'] as $route) {
+            config(['leasing.purchase_okp_invoices_from' => '2026-09-10']);
+            $invoice = $this->unconsidered([], $this->order(['order_number' => 'ORD-'.$route, 'purchase_order_id' => null]), 'INV-'.$route);
+            DB::table('orders')->where('id', $invoice->order_id)->update(self::BLANK);
+            $this->setRow($invoice, $facts + ['notes' => null]);
+            config($config);
+            $actor = User::factory()->superuser()->create();
+
+            if ($route === 'queue') {
+                $this->actingAs($actor, 'web')
+                    ->patch(route('reports.procurement.invoice-approval.update', $invoice->id), ['approval_status' => 'approved'])
+                    ->assertSessionHasNoErrors();
+            } else {
+                $this->actingAsForApi($actor)
+                    ->patchJson(route('api.order-invoices.approval', $invoice->id), ['approval_status' => 'approved'])
+                    ->assertOk();
+            }
+            $this->assertSame('approved', $invoice->fresh()->approval_status);
+
+            $invoice->fresh()->update(['total' => 106]);
+            $this->assertSame('approved', $invoice->fresh()->approval_status);
+        }
+    }
+
+    public function test_an_approval_already_given_with_no_account_can_be_resaved_disputed_and_reopened(): void
+    {
+        $actor = User::factory()->superuser()->create();
+        foreach (['approved', 'disputed', 'pending'] as $status) {
+            $invoice = $this->unconsidered([], $this->order(['order_number' => 'ORD-'.$status, 'purchase_order_id' => null]), 'INV-'.$status);
+            DB::table('orders')->where('id', $invoice->order_id)->update(self::BLANK);
+            $this->actingAs($actor, 'web');
+            config(['leasing.purchase_okp_mode' => 'off']);
+            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => 'approved']);
+            config(['leasing.purchase_okp_mode' => 'auto']);
+
+            app(InvoiceApproval::class)->apply($invoice->fresh(), $actor, ['approval_status' => $status, 'notes' => 'Filed']);
+            $this->assertSame($status, $invoice->fresh()->approval_status);
+            if ($status !== 'approved') {
+                $this->assertRefusedByQueueAndApi($invoice->fresh(), null, 'Set the account first');
+            }
+        }
+    }
+
+    public function test_once_its_account_is_set_every_purchase_check_still_applies(): void
+    {
+        $invoice = $this->blankInvoice();
+        $this->assertRefusedByQueueAndApi($invoice, null, 'Set the account first');
+
+        // Set, but not accepted.
+        $invoice->order->update(['funding_account' => 'purchase_admin']);
+        $this->assertRefusedByQueueAndApi($invoice->fresh());
+        $this->assertStringNotContainsString('Set the account first', $this->refusal($invoice->fresh()));
+
+        // Accepted, then its purchase order was closed. It waits for that to be reopened.
+        app(OkayToPay::class)->consider($invoice->fresh());
+        $this->accept($invoice->fresh());
+        $closed = trans('admin/purchase-orders/general.okp_reason_po_not_in_force', ['po' => 'PO-TEST-1']);
+        $invoice->fresh()->order->purchaseOrder->update(['status' => 'closed']);
+        $this->assertRefusedByQueueAndApi($invoice->fresh(), null, $closed);
+        $invoice->fresh()->order->purchaseOrder->update(['status' => 'open']);
+        $this->assertSame('', $this->refusal($invoice->fresh()));
+        $this->assertSame('approved', $invoice->fresh()->approval_status);
+    }
+
+    public function test_a_lease_still_sends_itself_and_one_with_no_account_never_does(): void
+    {
+        $blank = $this->accept($this->ingest($this->order(self::AS_LEASE + ['order_number' => 'ORD-BLANK', 'purchase_order_id' => null]), 'INV-BLANK'));
+        $lease = $this->accept($this->ingest($this->order(self::AS_LEASE + ['order_number' => 'ORD-LEASE', 'purchase_order_id' => null]), 'INV-LEASE'));
+        $this->assertSame([OkayToPay::QUEUED, OkayToPay::QUEUED], [$blank->okp_status, $lease->okp_status]);
+        DB::table('orders')->where('id', $blank->order_id)->update(['funding_account' => null]);
+
+        $this->assertSame(1, $this->dispatchDue());
+        $this->assertSame(OkayToPay::SENT, $lease->fresh()->okp_status);
+        $this->assertNotSame(OkayToPay::SENT, $blank->fresh()->okp_status);
+        Mail::assertSentCount(1);
+        Mail::assertSent(OkayToPayMail::class, fn (OkayToPayMail $mail) => $mail->hasTo('lessor@lessor.test'));
+    }
+
+    public function test_the_account_is_read_under_lock_and_checked_before_other_rules(): void
+    {
+        $invoice = $this->blankInvoice();
+        $stale = $invoice->fresh();
+        $stale->setRelation('order', $stale->order->replicate()->forceFill(['funding_account' => 'purchase_admin']));
+        $this->assertStringContainsString('Set the account first', $this->refusal($stale));
+
+        OkayToPayFlow::add($invoice->id, 'other-key', OkayToPayFlow::LEASE, 0);
+        $this->assertStringContainsString('Set the account first', $this->refusal($invoice->fresh()));
     }
 
     /** @return array<string, array{array<string, mixed>}> */
