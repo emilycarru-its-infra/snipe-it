@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Auth;
 
 /**
  * One recycling or donation pickup. The rules live in
@@ -41,6 +42,34 @@ class DisposalRun extends Model
         'scheduled_date' => 'date:Y-m-d',
         'picked_up_at' => 'date:Y-m-d',
     ];
+
+    /**
+     * A run has no company of its own; its devices do. With company support
+     * on, someone sees a run only when they can see every device on it, so
+     * nobody reads, changes or closes a run holding another company's. One
+     * with no devices left belongs to whoever started it. A purged device
+     * belongs to no company, so it hides nothing.
+     */
+    protected static function booted(): void
+    {
+        static::addGlobalScope('company', function (Builder $query) {
+            if (! Auth::hasUser() || Company::isCurrentUserAuthorized()) {
+                return;
+            }
+
+            $devices = fn ($sub) => $sub->selectRaw('1')
+                ->from('disposal_run_assets')
+                ->join('assets', 'assets.id', '=', 'disposal_run_assets.asset_id')
+                ->whereColumn('disposal_run_assets.disposal_run_id', 'disposal_runs.id');
+
+            $query
+                ->whereNotExists(fn ($sub) => $devices($sub)
+                    ->whereNotIn('assets.id', Asset::withTrashed()->select('assets.id')))
+                ->where(fn (Builder $q) => $q
+                    ->whereExists($devices)
+                    ->orWhere('disposal_runs.created_by', Auth::id()));
+        });
+    }
 
     /** @return BelongsToMany<Asset, $this> */
     public function assets(): BelongsToMany

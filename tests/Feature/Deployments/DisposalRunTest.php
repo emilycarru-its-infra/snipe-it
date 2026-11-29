@@ -4,6 +4,7 @@ namespace Tests\Feature\Deployments;
 
 use App\Models\Actionlog;
 use App\Models\Asset;
+use App\Models\Company;
 use App\Models\DisposalRun;
 use App\Models\Statuslabel;
 use App\Models\User;
@@ -53,9 +54,9 @@ class DisposalRunTest extends TestCase
         return DisposalRun::latest('id')->firstOrFail();
     }
 
-    private function pickUp(DisposalRun $run, ?string $date = null)
+    private function pickUp(DisposalRun $run, ?string $date = null, ?User $user = null)
     {
-        return $this->actingAs($this->admin, 'web')
+        return $this->actingAs($user ?? $this->admin, 'web')
             ->post(route('disposal-runs.picked-up', $run), ['picked_up_at' => $date ?? now()->toDateString()]);
     }
 
@@ -235,5 +236,104 @@ class DisposalRunTest extends TestCase
         $this->actingAsForApi($reader)->getJson(route('api.disposal-runs.index'))->assertOk();
         $this->postJson(route('api.disposal-runs.picked-up', $run), [])->assertForbidden();
         $this->actingAsForApi(User::factory()->create())->getJson(route('api.disposal-runs.index'))->assertForbidden();
+    }
+
+    private function companyUser(Company $company): User
+    {
+        return User::factory()->create([
+            'company_id' => $company->id,
+            'permissions' => json_encode(['deployments.view' => '1', 'deployments.edit' => '1']),
+        ]);
+    }
+
+    public function test_a_run_holding_another_companys_device_is_out_of_reach()
+    {
+        [$ours, $theirs] = Company::factory()->count(2)->create();
+        $mine = $this->device('OURS-1', 'Processing Recycling');
+        $other = $this->device('THEIRS-1', 'Processing Recycling');
+        Asset::whereKey($mine->id)->update(['company_id' => $ours->id]);
+        Asset::whereKey($other->id)->update(['company_id' => $theirs->id]);
+        $spare = $this->device('OURS-2', 'Processing Recycling');
+        Asset::whereKey($spare->id)->update(['company_id' => $ours->id]);
+        $mixed = $this->start($mine, $other);
+        $deleted = $this->device('THEIRS-2', 'Processing Recycling');
+        Asset::whereKey($deleted->id)->update(['company_id' => $theirs->id]);
+        $trashed = $this->start($deleted);
+        $deleted->delete();
+        $this->settings->enableMultipleFullCompanySupport();
+        $user = $this->companyUser($ours);
+        $date = ['picked_up_at' => now()->toDateString()];
+
+        foreach ([$mixed, $trashed] as $run) {
+            $this->actingAs($user, 'web');
+            $this->get(route('disposal-runs.show', $run))->assertRedirect(route('disposal-runs.index'));
+            $this->get(route('disposal-runs.csv', $run))->assertRedirect(route('disposal-runs.index'));
+            $this->post(route('disposal-runs.add', $run), ['asset_ids' => [$spare->id]])->assertRedirect(route('disposal-runs.index'));
+            $this->delete(route('disposal-runs.remove', [$run, $mine->id]))->assertRedirect(route('disposal-runs.index'));
+            $this->patch(route('disposal-runs.update', $run), ['notes' => 'x'])->assertRedirect(route('disposal-runs.index'));
+            $this->post(route('disposal-runs.picked-up', $run), $date)->assertRedirect(route('disposal-runs.index'));
+            $this->post(route('disposal-runs.cancel', $run))->assertRedirect(route('disposal-runs.index'));
+
+            $this->actingAsForApi($user);
+            foreach ([
+                $this->getJson(route('api.disposal-runs.show', $run)),
+                $this->postJson(route('api.disposal-runs.add', $run), ['asset_ids' => [$spare->id]]),
+                $this->deleteJson(route('api.disposal-runs.remove', [$run, $mine->id])),
+                $this->patchJson(route('api.disposal-runs.update', $run), ['notes' => 'x']),
+                $this->postJson(route('api.disposal-runs.picked-up', $run), $date),
+                $this->postJson(route('api.disposal-runs.cancel', $run)),
+            ] as $response) {
+                $this->assertNotSame('success', $response->json('status'));
+                $response->assertDontSee('THEIRS-');
+            }
+        }
+
+        $this->getJson(route('api.disposal-runs.index'))->assertOk()
+            ->assertJsonPath('payload.runs', [])->assertDontSee('THEIRS-');
+        $this->actingAs($user, 'web')->get(route('disposal-runs.index'))->assertOk()->assertDontSee('THEIRS-');
+
+        $this->actingAs($this->admin, 'web');
+        $this->assertTrue($mixed->fresh()->isOpen());
+        $this->assertNull($mixed->fresh()->notes);
+        $this->assertEqualsCanonicalizing([$mine->id, $other->id], $mixed->assets()->pluck('assets.id')->all());
+        $this->assertNull($mine->fresh()->decommission_date);
+        $this->get(route('disposal-runs.show', $mixed))->assertOk();
+    }
+
+    public function test_a_company_works_its_own_runs_and_an_empty_one_stays_with_its_creator()
+    {
+        [$ours, $theirs] = Company::factory()->count(2)->create();
+        $mine = $this->device('OURS-1', 'Processing Recycling');
+        $other = $this->device('THEIRS-1', 'Processing Recycling');
+        Asset::whereKey($mine->id)->update(['company_id' => $ours->id]);
+        Asset::whereKey($other->id)->update(['company_id' => $theirs->id]);
+        $this->settings->enableMultipleFullCompanySupport();
+        $creator = $this->companyUser($ours);
+
+        // Another company's device is not added.
+        $this->actingAs($creator, 'web')
+            ->post(route('disposal-runs.store'), ['asset_ids' => [$mine->id, $other->id]])
+            ->assertSessionHas('success');
+        $run = DisposalRun::firstOrFail();
+        $this->assertSame([$mine->id], $run->assets()->pluck('assets.id')->all());
+
+        $this->actingAs($this->companyUser($ours), 'web')->get(route('disposal-runs.show', $run))->assertOk();
+        $this->actingAs($this->companyUser($theirs), 'web')->get(route('disposal-runs.show', $run))->assertRedirect(route('disposal-runs.index'));
+
+        $this->actingAs($creator, 'web')->delete(route('disposal-runs.remove', [$run, $mine->id]))->assertSessionHas('success');
+        $this->get(route('disposal-runs.show', $run))->assertOk();
+        $this->actingAs($this->companyUser($theirs), 'web')->get(route('disposal-runs.show', $run))->assertRedirect(route('disposal-runs.index'));
+        $this->post(route('disposal-runs.add', $run), ['asset_ids' => [$other->id]])->assertRedirect(route('disposal-runs.index'));
+
+        $this->actingAs($creator, 'web')->post(route('disposal-runs.add', $run), ['asset_ids' => [$mine->id]]);
+        $this->pickUp($run, user: $creator)->assertSessionHas('success');
+        $this->assertNotNull($mine->fresh()->decommission_date);
+    }
+
+    public function test_a_run_that_does_not_exist_leads_back_to_the_list()
+    {
+        $this->actingAs($this->admin, 'web')->get(route('disposal-runs.show', 999999))
+            ->assertRedirect(route('disposal-runs.index'))
+            ->assertSessionHas('error');
     }
 }
