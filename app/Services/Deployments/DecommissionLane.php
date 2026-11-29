@@ -273,7 +273,7 @@ class DecommissionLane
     }
 
     /** Map a Processing status name onto its physical handling kind. */
-    private function kindOf(string $statusName): array
+    public function kindOf(string $statusName): array
     {
         $name = Str::lower($statusName);
 

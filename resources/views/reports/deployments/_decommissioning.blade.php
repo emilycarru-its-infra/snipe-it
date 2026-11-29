@@ -147,6 +147,9 @@
                 {{-- Returns go back to a lessor, so the same ticked rows can
                      be bundled into a pickup request instead. The button
                      re-targets the card's form; no second set of checkboxes. --}}
+                @if (array_key_exists($bucket['key'], \App\Services\Deployments\DisposalRuns::KINDS))
+                    <a href="{{ route('disposal-runs.index') }}" class="btn btn-xs btn-primary"><i class="fas fa-truck" aria-hidden="true"></i> {{ trans('admin/deployments/general.disposal_start') }}</a>
+                @endif
                 @if ($bucket['key'] === 'returns')
                     @can('deployments.edit')
                         <span style="display:inline-block; margin-left:14px;">

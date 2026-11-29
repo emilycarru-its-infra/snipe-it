@@ -22,6 +22,7 @@ use App\Http\Controllers\DeploymentCatalogController;
 use App\Http\Controllers\DeploymentItemsController;
 use App\Http\Controllers\DeploymentsController;
 use App\Http\Controllers\DepreciationsController;
+use App\Http\Controllers\DisposalRunsController;
 use App\Http\Controllers\EmailsController;
 use App\Http\Controllers\ExhibitCatalogController;
 use App\Http\Controllers\ExhibitEmailTemplatesController;
@@ -589,6 +590,25 @@ Route::group(['middleware' => 'auth'], function () {
         ->name('deployment-items.bulk-group');
     Route::post('deployments/decommission/location', [DeploymentsController::class, 'setHoldingLocation'])
         ->name('deployments.decommission.location');
+
+    // Recycling and donations leave together: what is waiting, and a page
+    // for each run. Before the buyout page, so "pickup" is never a tag.
+    Route::prefix('deployments/decommissioning/pickup')->name('disposal-runs.')->group(function () use ($deploymentCrumb) {
+        $crumb = fn (Trail $trail) => ($deploymentCrumb)($trail)
+            ->push(trans('admin/deployments/general.decom_nav'), route('deployments.decommissioning'))
+            ->push(trans('admin/deployments/general.disposal_title'), route('disposal-runs.index'));
+        Route::get('/', [DisposalRunsController::class, 'index'])->name('index')->breadcrumbs($crumb);
+        Route::post('/', [DisposalRunsController::class, 'store'])->name('store');
+        Route::get('{run}', [DisposalRunsController::class, 'show'])->whereNumber('run')->name('show')
+            ->breadcrumbs(fn (Trail $trail, $run) => $crumb($trail)
+                ->push(trans('admin/deployments/general.disposal_run_number', ['id' => is_object($run) ? $run->id : $run]), route('disposal-runs.show', $run)));
+        Route::patch('{run}', [DisposalRunsController::class, 'update'])->whereNumber('run')->name('update');
+        Route::post('{run}/assets', [DisposalRunsController::class, 'add'])->whereNumber('run')->name('add');
+        Route::delete('{run}/assets/{asset}', [DisposalRunsController::class, 'remove'])->whereNumber(['run', 'asset'])->name('remove');
+        Route::post('{run}/picked-up', [DisposalRunsController::class, 'pickedUp'])->whereNumber('run')->name('picked-up');
+        Route::post('{run}/cancel', [DisposalRunsController::class, 'cancel'])->whereNumber('run')->name('cancel');
+        Route::get('{run}/csv', [DisposalRunsController::class, 'csv'])->whereNumber('run')->name('csv');
+    });
 
     // A device leaving by purchase rather than pickup: the quote, the split,
     // the decision, the invoice, the payment. The per-device page is the

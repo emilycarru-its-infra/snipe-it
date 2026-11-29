@@ -346,6 +346,20 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             ->name('api.lease-pickups.cancel');
     });
 
+    /**
+     * Recycling and donation pickups: what is waiting, and every run.
+     */
+    Route::group(['prefix' => 'disposal-runs'], function () {
+        Route::get('/', [Api\DisposalRunsController::class, 'index'])->name('api.disposal-runs.index');
+        Route::post('/', [Api\DisposalRunsController::class, 'store'])->name('api.disposal-runs.store');
+        Route::get('{run}', [Api\DisposalRunsController::class, 'show'])->name('api.disposal-runs.show');
+        Route::patch('{run}', [Api\DisposalRunsController::class, 'update'])->name('api.disposal-runs.update');
+        Route::post('{run}/assets', [Api\DisposalRunsController::class, 'add'])->name('api.disposal-runs.add');
+        Route::delete('{run}/assets/{asset}', [Api\DisposalRunsController::class, 'remove'])->whereNumber('asset')->name('api.disposal-runs.remove');
+        Route::post('{run}/picked-up', [Api\DisposalRunsController::class, 'pickedUp'])->name('api.disposal-runs.picked-up');
+        Route::post('{run}/cancel', [Api\DisposalRunsController::class, 'cancel'])->name('api.disposal-runs.cancel');
+    });
+
     // GUI-editable toolbar — readable and writable by admins, so the
     // chrome itself can be reshaped agentically.
     Route::get('settings/toolbar', [ToolbarController::class, 'apiShow'])
