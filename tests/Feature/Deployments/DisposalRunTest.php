@@ -2,12 +2,17 @@
 
 namespace Tests\Feature\Deployments;
 
+use App\Mail\DisposalRunReceivingMail;
 use App\Models\Actionlog;
 use App\Models\Asset;
 use App\Models\Company;
 use App\Models\DisposalRun;
+use App\Models\EmailTemplate;
+use App\Models\Location;
 use App\Models\Statuslabel;
 use App\Models\User;
+use App\Services\EmailLogLinker;
+use Illuminate\Support\Facades\Mail;
 use Tests\TestCase;
 
 /**
@@ -24,7 +29,8 @@ class DisposalRunTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->admin = User::factory()->superuser()->create();
+        config(['leasing.pickup_receiving_to' => '', 'leasing.pickup_request_cc' => '']);
+        $this->admin = User::factory()->superuser()->create(['email' => 'admin@example.test']);
         foreach (['Processing Recycling', 'Processing Donation', 'Processing Return'] as $name) {
             $this->status[$name] = Statuslabel::factory()->create(['name' => $name, 'pending' => 1, 'deployable' => 0, 'archived' => 0]);
         }
@@ -335,5 +341,149 @@ class DisposalRunTest extends TestCase
         $this->actingAs($this->admin, 'web')->get(route('disposal-runs.show', 999999))
             ->assertRedirect(route('disposal-runs.index'))
             ->assertSessionHas('error');
+    }
+
+    public function test_receiving_is_told_once_and_again_when_the_booking_changes()
+    {
+        Mail::fake();
+        config(['leasing.pickup_receiving_to' => 'dock@example.test', 'leasing.pickup_request_cc' => 'team@example.test']);
+        $asset = $this->device('RECYCLE-1', 'Processing Recycling');
+        $run = $this->start($asset);
+
+        $this->patch(route('disposal-runs.update', $run), ['collector' => 'A recycler']);
+        Mail::assertNothingSent();
+
+        $booking = ['collector' => 'A recycler', 'reference' => 'R-7', 'scheduled_date' => '2027-03-10', 'scheduled_window' => '10:00-12:00'];
+        $this->patch(route('disposal-runs.update', $run), $booking)->assertSessionHas('success');
+        Mail::assertSent(DisposalRunReceivingMail::class, fn (DisposalRunReceivingMail $mail) => $mail->hasTo('dock@example.test')
+            && $mail->hasCc('team@example.test')
+            && $mail->hasCc('admin@example.test')
+            && ! $mail->updated);
+        $this->assertNotNull($run->fresh()->receiving_notified_at);
+
+        $notice = new DisposalRunReceivingMail($run->fresh(), $this->admin);
+        foreach (['A recycler', 'R-7', 'Wednesday, March 10, 2027', '10:00-12:00', $asset->model->name] as $text) {
+            $notice->assertSeeInHtml($text);
+        }
+        $notice->assertDontSeeInHtml('RECYCLE-1');
+
+        // Saved again unchanged, or with only new notes: nothing to tell them.
+        $this->patch(route('disposal-runs.update', $run), $booking + ['notes' => 'Bring a cart']);
+        Mail::assertSent(DisposalRunReceivingMail::class, 1);
+
+        $this->patch(route('disposal-runs.update', $run), ['scheduled_window' => '13:00-15:00']);
+        Mail::assertSent(DisposalRunReceivingMail::class, 2);
+        Mail::assertSent(DisposalRunReceivingMail::class, fn (DisposalRunReceivingMail $mail) => $mail->updated);
+    }
+
+    public function test_receiving_is_not_told_when_it_should_not_be()
+    {
+        Mail::fake();
+        $run = $this->start($this->device('RECYCLE-1', 'Processing Recycling'));
+        $update = fn (array $data) => $this->patch(route('disposal-runs.update', $run), $data)->assertSessionHas('success');
+
+        // No address is set, staff chose not to, or it would leave the organization.
+        $update(['scheduled_date' => '2027-03-10']);
+        config(['leasing.pickup_receiving_to' => 'dock@example.test']);
+        $update(['scheduled_window' => '10:00', 'notify_receiving' => '0']);
+        config(['leasing.pickup_receiving_to' => 'dock@outside.example']);
+        $update(['scheduled_window' => '11:00']);
+
+        Mail::assertNothingSent();
+        $this->assertNull($run->fresh()->receiving_notified_at);
+    }
+
+    public function test_a_failed_email_keeps_the_booking_and_saving_again_retries()
+    {
+        config(['leasing.pickup_receiving_to' => 'dock@example.test']);
+        $run = $this->start($this->device('RECYCLE-1', 'Processing Recycling'));
+        $mailer = Mail::getFacadeRoot();
+        Mail::shouldReceive('to')->once()->andThrow(new \RuntimeException('relay down'));
+
+        $this->patch(route('disposal-runs.update', $run), ['scheduled_date' => '2027-03-10'])->assertSessionHas('success');
+        $this->assertSame('scheduled', $run->fresh()->status);
+        $this->assertNull($run->fresh()->receiving_notified_at);
+
+        Mail::swap($mailer);
+        Mail::fake();
+        $this->patch(route('disposal-runs.update', $run), ['scheduled_date' => '2027-03-10']);
+        Mail::assertSent(DisposalRunReceivingMail::class, 1);
+    }
+
+    public function test_the_api_tells_receiving_when_a_run_starts_with_a_date()
+    {
+        Mail::fake();
+        config(['leasing.pickup_receiving_to' => 'dock@example.test']);
+        $first = $this->device('FIRST-1', 'Processing Recycling');
+        $second = $this->device('SECOND-1', 'Processing Donation');
+        $this->actingAsForApi($this->admin);
+
+        $this->postJson(route('api.disposal-runs.store'), [
+            'asset_ids' => [$first->id], 'scheduled_date' => '2027-03-10', 'notify_receiving' => false,
+        ])->assertJsonPath('payload.run.receiving_notified_at', null);
+        Mail::assertNothingSent();
+
+        $sent = $this->postJson(route('api.disposal-runs.store'), ['asset_ids' => [$second->id], 'scheduled_date' => '2027-03-10'])
+            ->json('payload.run.receiving_notified_at');
+        $this->assertNotNull($sent);
+        Mail::assertSent(DisposalRunReceivingMail::class, 1);
+    }
+
+    public function test_typed_text_stays_text_in_the_receiving_email()
+    {
+        $link = '[Open](https://evil.example/x)';
+        $image = '![x](https://evil.example/pixel.png)';
+        $asset = $this->device('RECYCLE-1', 'Processing Recycling');
+        $asset->model->update(['name' => 'Model | '.$link]);
+        Asset::whereKey($asset->id)->update(['location_id' => Location::factory()->create(['name' => 'Room '.$link])->id]);
+        $sender = User::factory()->superuser()->create(['first_name' => $link, 'last_name' => 'Sender']);
+        $run = $this->start($asset);
+        $run->update([
+            'collector' => $link.' <b>bold</b> <https://evil.example/y>',
+            'reference' => $image."\n\n# Heading\n\n[ref]: https://evil.example/z",
+            'scheduled_window' => '\\[Open](https://evil.example/w) `code`',
+            'scheduled_date' => '2027-03-10',
+        ]);
+
+        $check = function () use ($run, $sender) {
+            $html = (new DisposalRunReceivingMail($run->fresh(), $sender))->render();
+            $this->assertDoesNotMatchRegularExpression('/(href|src)="[^"]*evil\.example/i', $html);
+            $this->assertStringNotContainsString('<b>bold</b>', $html);
+            $this->assertStringContainsString('[Open](https://evil.example/x)', $html);
+
+            return $html;
+        };
+
+        $html = $check();
+        $this->assertStringContainsString('Model | [Open]', $html);
+        $this->assertStringContainsString('&lt;b&gt;bold', $html);
+        $this->assertStringNotContainsString('>Heading</h1>', $html);
+
+        // Custom wording gets the same plain values.
+        EmailTemplate::updateOrCreate(['key' => DisposalRunReceivingMail::KEY], [
+            'body' => 'CUSTOM {{run.collector}} {{run.reference}} {{when}} {{sender.full_name}} {{#each locations}}{{@key}} {{/each}}{{#each models}}{{@key}} {{/each}}',
+        ]);
+        $this->assertStringContainsString('CUSTOM', $check());
+    }
+
+    public function test_single_line_details_reject_line_breaks()
+    {
+        $run = $this->start($this->device('RECYCLE-1', 'Processing Recycling'));
+
+        foreach (['collector', 'reference', 'scheduled_window'] as $field) {
+            $this->patch(route('disposal-runs.update', $run), [$field => "one\ntwo"])->assertSessionHasErrors($field);
+        }
+        $this->patch(route('disposal-runs.update', $run), ['notes' => "one\ntwo"])->assertSessionHasNoErrors();
+    }
+
+    public function test_the_email_log_links_the_notice_to_its_run_and_devices()
+    {
+        $asset = $this->device('RECYCLE-1', 'Processing Recycling');
+        $run = $this->start($asset);
+
+        $linked = collect(EmailLogLinker::fromData((new DisposalRunReceivingMail($run, $this->admin))->buildViewData()));
+
+        $this->assertTrue($linked->contains(fn ($model) => $model instanceof DisposalRun && $model->is($run)));
+        $this->assertTrue($linked->contains(fn ($model) => $model instanceof Asset && $model->id === $asset->id));
     }
 }

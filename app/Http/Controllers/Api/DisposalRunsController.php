@@ -58,7 +58,7 @@ class DisposalRunsController extends Controller
             'asset_ids' => 'required|array|min:1',
             'asset_ids.*' => 'integer',
         ] + DisposalRuns::detailRules());
-        $result = $this->runs->start($data['asset_ids'], $data, $request->user());
+        $result = $this->runs->start($data['asset_ids'], $data, $request->user(), $request->boolean('notify_receiving', true));
 
         if (! $result['run']) {
             return response()->json(Helper::formatStandardApiResponse('error', ['skipped' => $result['skipped']],
@@ -90,7 +90,8 @@ class DisposalRunsController extends Controller
 
         $data = $request->validate(DisposalRuns::detailRules());
 
-        return $this->attempt($run, fn () => $this->runs->update($run, $data));
+        return $this->attempt($run, fn () => $this->runs->update(
+            $run, $data, $request->user(), $request->boolean('notify_receiving', true)));
     }
 
     public function pickedUp(Request $request, DisposalRun $run): JsonResponse
@@ -139,6 +140,7 @@ class DisposalRunsController extends Controller
             'reference' => $run->reference,
             'scheduled_date' => $run->scheduled_date?->toDateString(),
             'scheduled_window' => $run->scheduled_window,
+            'receiving_notified_at' => $run->receiving_notified_at?->toIso8601String(),
             'picked_up_at' => $run->picked_up_at?->toDateString(),
             'picked_up_by' => $run->picked_up_by,
             'notes' => $run->notes,
