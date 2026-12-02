@@ -493,6 +493,8 @@ Route::group(['middleware' => 'auth'], function () {
         ->name('deployments.checks.start');
     Route::post('deployments/storage/checks/{check}/confirm', [InventoryChecksController::class, 'confirm'])
         ->name('deployments.checks.confirm');
+    Route::post('deployments/storage/checks/{check}/undo', [InventoryChecksController::class, 'undo'])
+        ->name('deployments.checks.undo');
     Route::post('deployments/storage/checks/{check}/reopen', [InventoryChecksController::class, 'reopen'])
         ->name('deployments.checks.reopen');
     Route::post('deployments/storage/checks/{check}/same', [InventoryChecksController::class, 'sameDisplay'])
@@ -607,6 +609,8 @@ Route::group(['middleware' => 'auth'], function () {
         Route::delete('{run}/assets/{asset}', [DisposalRunsController::class, 'remove'])->whereNumber(['run', 'asset'])->name('remove');
         Route::post('{run}/picked-up', [DisposalRunsController::class, 'pickedUp'])->whereNumber('run')->name('picked-up');
         Route::post('{run}/cancel', [DisposalRunsController::class, 'cancel'])->whereNumber('run')->name('cancel');
+        Route::post('{run}/undo-picked-up', [DisposalRunsController::class, 'undoPickedUp'])->whereNumber('run')->name('undo-picked-up');
+        Route::post('{run}/reopen', [DisposalRunsController::class, 'reopen'])->whereNumber('run')->name('reopen');
         Route::get('{run}/csv', [DisposalRunsController::class, 'csv'])->whereNumber('run')->name('csv');
     });
 

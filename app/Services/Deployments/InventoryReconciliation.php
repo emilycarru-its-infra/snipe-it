@@ -26,6 +26,10 @@ use InvalidArgumentException;
  * look at the desk can identify. Either answer ends with an asset carrying
  * the serial the monitor reports, so that is what completes one. A check
  * missing from a later report stays pending: the computer may just be off.
+ *
+ * Every confirmation can be undone on its own. The check keeps the record as
+ * it stood before and after each one, and undo puts back what that step
+ * changed, but only while nothing else has changed it since.
  */
 class InventoryReconciliation
 {
@@ -118,7 +122,7 @@ class InventoryReconciliation
     private function presentOne(InventoryCheck $check, Collection $staged, Collection $locations, Collection $statuses, Collection $held): array
     {
         $asset = $check->asset;
-        $row = ['check' => $check, 'asset' => $asset, 'fields' => [], 'held' => collect()];
+        $row = ['check' => $check, 'asset' => $asset, 'fields' => [], 'held' => collect(), 'undoable' => $this->undoable($check)];
 
         if ($check->kind === InventoryCheck::DISPLAY) {
             $row['held'] = collect($check->details['held_asset_ids'] ?? [])
@@ -208,6 +212,7 @@ class InventoryReconciliation
                 throw new InvalidArgumentException(trans('admin/deployments/general.recon_stale'));
             }
 
+            $before = $this->snapshot($asset);
             if ($field === 'status' && $this->isMissing($value)) {
                 $this->markMissing($asset, $value, $user);
             } elseif ($value !== $current) {
@@ -222,6 +227,15 @@ class InventoryReconciliation
                 $field.'_confirmed_by' => $user->id,
             ]);
             $this->settle($check, $asset->refresh(), $user);
+            $undo = $check->undo ?? [];
+            $undo[$field] = ['before' => $before, 'after' => $this->snapshot($asset), 'by' => $user->id, 'at' => now()->toIso8601String()];
+            // A confirmation the step above cleared has nothing left to undo.
+            foreach (['location', 'status'] as $other) {
+                if (! $check->{$other.'_confirmed_at'}) {
+                    unset($undo[$other]);
+                }
+            }
+            $check->undo = $undo;
             $check->save();
 
             $this->storage->log($asset->id, trans('admin/deployments/general.recon_log_'.$field, [
@@ -233,14 +247,149 @@ class InventoryReconciliation
         });
     }
 
-    /** Send a check back to be looked at again. */
+    /** Send a check back to be looked at again. Undo puts back any change it made. */
     public function reopen(InventoryCheck $check): void
     {
         $check->update([
             'location_id' => null, 'location_confirmed_at' => null, 'location_confirmed_by' => null,
             'status_id' => null, 'status_confirmed_at' => null, 'status_confirmed_by' => null,
-            'completed_at' => null, 'completed_by' => null,
+            'completed_at' => null, 'completed_by' => null, 'undo' => null,
         ]);
+    }
+
+    /** The steps on this check that undo can take back: location, status, display. */
+    public function undoable(InventoryCheck $check): array
+    {
+        if ($check->kind === InventoryCheck::DISPLAY) {
+            $closed = $check->isDone() && filled($check->notes) && ! isset($check->undo['display']);
+
+            return isset($check->undo['display']) || $closed ? ['display'] : [];
+        }
+
+        return array_values(array_filter(['location', 'status'],
+            fn (string $field) => $check->{$field.'_confirmed_at'} && isset($check->undo[$field])));
+    }
+
+    /**
+     * Take back one step. For a storage check, the location or status
+     * confirmation: anything it changed on the device is put back and the
+     * check is open again. For a display check, the serial a same-monitor
+     * answer gave is put back, or a note that closed it is reopened. Refused
+     * when the record has changed since, so a later edit is never lost.
+     */
+    public function undo(InventoryCheck $check, string $field, User $user): InventoryCheck
+    {
+        return DB::transaction(function () use ($check, $field, $user) {
+            $check = InventoryCheck::whereKey($check->id)->lockForUpdate()->firstOrFail();
+            if (! in_array($field, $this->undoable($check), true)) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_nothing_to_undo'));
+            }
+
+            if ($field === 'display') {
+                $this->undoDisplay($check, $user);
+
+                return $check;
+            }
+
+            $asset = Asset::whereKey($check->asset_id)->lockForUpdate()->first();
+            if (! $asset) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_not_open'));
+            }
+
+            ['before' => $before, 'after' => $after] = $check->undo[$field];
+            $now = $this->snapshot($asset);
+            $changed = [];
+            foreach (['rtd_location_id', 'location_id', 'status_id'] as $column) {
+                if (($before[$column] ?? null) !== ($after[$column] ?? null)) {
+                    $changed[$column] = $before[$column] ?? null;
+                    if (($now[$column] ?? null) !== ($after[$column] ?? null)) {
+                        throw new InvalidArgumentException(trans('admin/deployments/general.recon_undo_stale'));
+                    }
+                }
+            }
+            $rooms = [];
+            foreach ($after['staged'] ?? [] as $itemId => $room) {
+                if (($before['staged'][$itemId] ?? null) !== $room) {
+                    if (! array_key_exists($itemId, $now['staged']) || $now['staged'][$itemId] !== $room) {
+                        throw new InvalidArgumentException(trans('admin/deployments/general.recon_undo_stale'));
+                    }
+                    $rooms[$itemId] = $before['staged'][$itemId] ?? null;
+                }
+            }
+
+            if ($changed) {
+                if ($user->cannot('update', $asset)) {
+                    throw new InvalidArgumentException(trans('admin/deployments/general.recon_edit_denied'));
+                }
+                $asset->forceFill($changed);
+                if (! $asset->save()) {
+                    throw new InvalidArgumentException((string) $asset->getErrors()->first());
+                }
+            }
+            $names = Location::withTrashed()->pluck('name', 'id');
+            foreach ($rooms as $itemId => $room) {
+                DeploymentItem::whereKey((int) $itemId)->update(['storage_location_id' => $room]);
+                $this->storage->log($asset->id, trans('admin/deployments/general.storage_log_staged', [
+                    'from' => $names->get($after['staged'][$itemId] ?? null) ?: trans('admin/deployments/general.storage_log_no_room'),
+                    'to' => $names->get($room) ?: trans('admin/deployments/general.storage_log_no_room'),
+                ]));
+            }
+
+            $undo = $check->undo;
+            unset($undo[$field]);
+            $check->fill([
+                $field.'_id' => null, $field.'_confirmed_at' => null, $field.'_confirmed_by' => null,
+                'completed_at' => null, 'completed_by' => null, 'undo' => $undo ?: null,
+            ])->save();
+
+            $this->storage->log($asset->id, trans('admin/deployments/general.recon_log_undo_'.$field, ['round' => $check->round]));
+
+            return $check;
+        });
+    }
+
+    private function undoDisplay(InventoryCheck $check, User $user): void
+    {
+        $entry = $check->undo['display'] ?? null;
+        if ($entry) {
+            $asset = Asset::whereKey($entry['asset_id'])->lockForUpdate()->first();
+            if (! $asset || $this->serialKey((string) $asset->serial) !== $this->serialKey((string) $entry['after'])) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_undo_stale'));
+            }
+            if ($user->cannot('update', $asset)) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_edit_denied'));
+            }
+            $asset->serial = $entry['before'];
+            if (! $asset->save()) {
+                throw new InvalidArgumentException((string) $asset->getErrors()->first());
+            }
+        }
+
+        $check->fill(['asset_id' => null, 'completed_at' => null, 'completed_by' => null, 'undo' => null])->save();
+    }
+
+    /**
+     * What a step can change on a device: where it is, its home, its status,
+     * and the room each of its open wave rows stages it in.
+     *
+     * @return array{rtd_location_id: int|null, location_id: int|null, status_id: int|null, staged: array<string, int|null>}
+     */
+    private function snapshot(Asset $asset): array
+    {
+        $id = fn ($value) => $value ? (int) $value : null;
+
+        return [
+            'rtd_location_id' => $id($asset->rtd_location_id),
+            'location_id' => $id($asset->location_id),
+            'status_id' => $id($asset->status_id),
+            'staged' => DeploymentItem::query()
+                ->where('asset_id', $asset->id)
+                ->whereNull('deployed_at')
+                ->orderBy('id')
+                ->pluck('storage_location_id', 'id')
+                ->mapWithKeys(fn ($room, $itemId) => [(string) $itemId => $id($room)])
+                ->all(),
+        ];
     }
 
     private function correctLocation(Asset $asset, ?DeploymentItem $staged, int $locationId): void
@@ -334,6 +483,7 @@ class InventoryReconciliation
                 ],
                 'last_reported_at' => now(),
                 'asset_id' => null,
+                'undo' => null,
                 'completed_at' => null,
                 'completed_by' => null,
             ]);
@@ -385,17 +535,22 @@ class InventoryReconciliation
         }
 
         // The asset observer completes the check once the serial is saved.
+        $previous = $asset->serial;
         $asset->serial = $check->serial;
         if (! $asset->save()) {
             throw new InvalidArgumentException((string) $asset->getErrors()->first());
         }
+
+        $check->refresh();
+        $check->undo = ['display' => ['asset_id' => $asset->id, 'before' => $previous, 'after' => $asset->serial]];
+        $check->save();
     }
 
     /** Close a display check no serial change can settle, saying what was found. */
     public function closeDisplay(InventoryCheck $check, string $notes, User $user): void
     {
         $this->assertOpenDisplay($check);
-        $check->update(['notes' => $notes, 'completed_at' => now(), 'completed_by' => $user->id]);
+        $check->update(['notes' => $notes, 'completed_at' => now(), 'completed_by' => $user->id, 'undo' => null]);
     }
 
     private function assertOpenDisplay(InventoryCheck $check): void

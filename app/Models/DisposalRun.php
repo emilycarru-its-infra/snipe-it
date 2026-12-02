@@ -79,7 +79,7 @@ class DisposalRun extends Model
     {
         return $this->belongsToMany(Asset::class, 'disposal_run_assets')
             ->withTrashed()
-            ->withPivot('picked_up')
+            ->withPivot('picked_up', 'previous_status_id')
             ->withTimestamps();
     }
 

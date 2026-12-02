@@ -486,4 +486,78 @@ class DisposalRunTest extends TestCase
         $this->assertTrue($linked->contains(fn ($model) => $model instanceof DisposalRun && $model->is($run)));
         $this->assertTrue($linked->contains(fn ($model) => $model instanceof Asset && $model->id === $asset->id));
     }
+
+    public function test_a_pickup_recorded_by_mistake_can_be_undone()
+    {
+        $recycle = $this->device('RECYCLE-1', 'Processing Recycling');
+        $donate = $this->device('DONATE-1', 'Processing Donation');
+        $run = $this->start($recycle, $donate);
+        $this->pickUp($run)->assertSessionHas('success');
+        $this->get(route('disposal-runs.show', $run))->assertSee('Undo pickup');
+
+        $this->post(route('disposal-runs.undo-picked-up', $run))->assertSessionHas('success');
+
+        foreach ([[$recycle, 'Processing Recycling'], [$donate, 'Processing Donation']] as [$asset, $status]) {
+            $asset->refresh();
+            $this->assertEquals($this->status[$status]->id, $asset->status_id);
+            $this->assertNull($asset->decommission_date);
+        }
+        $run->refresh();
+        $this->assertSame('open', $run->status);
+        $this->assertNull($run->picked_up_at);
+
+        // Open again, so it can be picked up for real.
+        $this->pickUp($run)->assertSessionHas('success');
+        $this->assertSame('picked_up', $run->fresh()->status);
+    }
+
+    public function test_undoing_a_pickup_leaves_a_device_changed_since_alone()
+    {
+        $recycle = $this->device('RECYCLE-1', 'Processing Recycling');
+        $other = $this->device('RECYCLE-2', 'Processing Recycling');
+        $run = $this->start($recycle, $other);
+        $this->pickUp($run, now()->subDays(2)->toDateString());
+        Asset::whereKey($other->id)->update(['decommission_date' => now()->toDateString()]);
+
+        $this->post(route('disposal-runs.undo-picked-up', $run))->assertSessionHas('warning');
+
+        $this->assertNull($recycle->fresh()->decommission_date);
+        $this->assertEquals($this->status['Recycled']->id, $other->fresh()->status_id);
+    }
+
+    public function test_a_cancelled_run_can_be_reopened_over_the_api()
+    {
+        $recycle = $this->device('RECYCLE-1', 'Processing Recycling');
+        $run = $this->start($recycle);
+        $this->actingAsForApi($this->admin)->postJson(route('api.disposal-runs.cancel', $run))->assertOk();
+
+        $this->actingAsForApi($this->admin)->postJson(route('api.disposal-runs.reopen', $run))
+            ->assertOk()->assertJsonPath('status', 'success');
+        $this->assertSame('open', $run->fresh()->status);
+
+        $this->actingAsForApi($this->admin)->postJson(route('api.disposal-runs.picked-up', $run), ['picked_up_at' => now()->toDateString()])->assertOk();
+        $this->actingAsForApi($this->admin)->postJson(route('api.disposal-runs.undo-picked-up', $run))
+            ->assertOk()->assertJsonPath('status', 'success');
+        $this->assertEquals($this->status['Processing Recycling']->id, $recycle->fresh()->status_id);
+    }
+
+    public function test_a_cancelled_run_stays_closed_if_its_device_went_on_another_run()
+    {
+        $recycle = $this->device('RECYCLE-1', 'Processing Recycling');
+        $run = $this->start($recycle);
+        $this->post(route('disposal-runs.cancel', $run));
+        $this->start($recycle);
+
+        $this->post(route('disposal-runs.reopen', $run))->assertSessionHas('error');
+        $this->assertSame('cancelled', $run->fresh()->status);
+    }
+
+    public function test_every_change_on_a_run_asks_first()
+    {
+        $recycle = $this->device('RECYCLE-1', 'Processing Recycling');
+        $this->actingAs($this->admin, 'web')->get(route('disposal-runs.index'))->assertSee('Start a pickup run with :count device(s)?', false);
+        $run = $this->start($recycle);
+
+        $this->get(route('disposal-runs.show', $run))->assertSee('Remove RECYCLE-1 from this run?');
+    }
 }

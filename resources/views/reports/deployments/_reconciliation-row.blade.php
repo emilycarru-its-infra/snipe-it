@@ -1,5 +1,6 @@
 {{-- One physical check on one line. Needs $row from
-     InventoryReconciliation::present(). --}}
+     InventoryReconciliation::present(). Every action asks first, and every
+     confirmation can be undone. --}}
 @php
     $check = $row['check'];
     $asset = $row['asset'];
@@ -7,6 +8,8 @@
     $isDisplay = $check->kind === \App\Models\InventoryCheck::DISPLAY;
     $name = $isDisplay ? (($details['host_name'] ?? null) ?: ($details['host_serial'] ?? '')) : $asset?->name;
     $model = $isDisplay ? ($details['name'] ?? '') : $asset?->model?->name;
+    $tag = $asset?->asset_tag ?: $check->serial;
+    $undoUrl = route('deployments.checks.undo', $check);
 @endphp
 <tr data-check-id="{{ $check->id }}">
     <td>{{ trans('admin/deployments/general.recon_kind_'.$check->kind) }}</td>
@@ -33,6 +36,7 @@
                         @foreach ($row['held'] as $held)
                             <option value="{{ $held->id }}"
                                     data-confirm="{{ trans('admin/deployments/general.recon_same_confirm', ['tag' => $held->asset_tag, 'serial' => $check->serial]) }}"
+                                    data-checkin-confirm="{{ trans('admin/deployments/general.recon_different_confirm', ['tag' => $held->asset_tag]) }}"
                                     data-checkin="{{ $held->assigned_to ? route('hardware.checkin.create', $held->id) : '' }}">{{ $held->asset_tag }} ({{ $held->serial ?: trans('admin/deployments/general.recon_none') }})</option>
                         @endforeach
                     </select>
@@ -49,19 +53,29 @@
                     <div class="rc-set">
                         @if ($value['confirmed'])
                             <span class="rc-clip text-success" title="{{ trans('admin/deployments/general.recon_confirmed', ['name' => $value['by'], 'date' => $value['at']->format('Y-m-d')]) }}"><i class="fas fa-check" aria-hidden="true"></i> {{ $value['by'] }}</span>
+                            @if (in_array($field, $row['undoable'], true))
+                                @can('deployments.edit')
+                                    <button type="button" class="btn btn-xs btn-default rc-post"
+                                            data-url="{{ $undoUrl }}"
+                                            data-body="{{ json_encode(['field' => $field]) }}"
+                                            data-confirm="{{ trans('admin/deployments/general.recon_undo_confirm_'.$field, ['tag' => $tag]) }}">{{ trans('admin/deployments/general.recon_undo') }}</button>
+                                @endcan
+                            @endif
                         @elseif (! $check->isDone() && $asset && ! $asset->trashed())
                             @can('deployments.edit')
                                 @if ($value['id'])
                                     <button type="button" class="btn btn-xs btn-success rc-post"
                                             data-url="{{ route('deployments.checks.confirm', $check) }}"
-                                            data-body="{{ json_encode(['field' => $field, 'value' => $value['id'], 'expected' => $value['id']]) }}">{{ trans('admin/deployments/general.recon_confirm') }}</button>
+                                            data-body="{{ json_encode(['field' => $field, 'value' => $value['id'], 'expected' => $value['id']]) }}"
+                                            data-confirm="{{ trans('admin/deployments/general.recon_confirm_'.$field, ['tag' => $tag, 'value' => $value['name']]) }}">{{ trans('admin/deployments/general.recon_confirm') }}</button>
                                 @else
                                     <span class="btn btn-xs btn-success rc-blank" aria-hidden="true">{{ trans('admin/deployments/general.recon_confirm') }}</span>
                                 @endif
                                 <button type="button" class="btn btn-xs btn-default rc-change"
                                         data-url="{{ route('deployments.checks.confirm', $check) }}"
                                         data-field="{{ $field }}" data-expected="{{ $value['id'] }}"
-                                        data-device="{{ $asset->asset_tag }}">{{ trans('admin/deployments/general.recon_change') }}</button>
+                                        data-current="{{ $value['name'] ?: trans('admin/deployments/general.recon_none') }}"
+                                        data-device="{{ $tag }}">{{ trans('admin/deployments/general.recon_change') }}</button>
                             @endcan
                         @endif
                     </div>
@@ -83,10 +97,12 @@
                 @if ($isDisplay && ! $check->isDone())
                     <button type="button" class="btn btn-xs btn-default rc-close"
                             data-url="{{ route('deployments.checks.close', $check) }}"
-                            data-device="{{ $check->serial }}">{{ trans('admin/deployments/general.recon_close') }}</button>
-                @elseif (! $isDisplay && $check->isDone())
+                            data-device="{{ $tag }}">{{ trans('admin/deployments/general.recon_close') }}</button>
+                @elseif ($isDisplay && in_array('display', $row['undoable'], true))
                     <button type="button" class="btn btn-xs btn-default rc-post"
-                            data-url="{{ route('deployments.checks.reopen', $check) }}" data-body="{}">{{ trans('admin/deployments/general.recon_reopen') }}</button>
+                            data-url="{{ $undoUrl }}"
+                            data-body="{{ json_encode(['field' => 'display']) }}"
+                            data-confirm="{{ trans('admin/deployments/general.'.(isset($check->undo['display']) ? 'recon_undo_confirm_same' : 'recon_undo_confirm_closed'), ['tag' => $tag]) }}">{{ trans('admin/deployments/general.recon_undo') }}</button>
                 @endif
             @endcan
         </div>

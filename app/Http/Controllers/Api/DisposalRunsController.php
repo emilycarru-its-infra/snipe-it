@@ -104,6 +104,20 @@ class DisposalRunsController extends Controller
             $run, $request->date('picked_up_at')->toDateString(), $request->user()));
     }
 
+    public function undoPickedUp(Request $request, DisposalRun $run): JsonResponse
+    {
+        $this->authorize('deployments.edit');
+
+        return $this->attempt($run, fn () => $this->runs->undoPickedUp($run, $request->user()));
+    }
+
+    public function reopen(DisposalRun $run): JsonResponse
+    {
+        $this->authorize('deployments.edit');
+
+        return $this->attempt($run, fn () => $this->runs->reopen($run));
+    }
+
     public function cancel(DisposalRun $run): JsonResponse
     {
         $this->authorize('deployments.edit');

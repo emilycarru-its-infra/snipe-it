@@ -221,6 +221,7 @@ class DisposalRuns
 
             $went = [];
             $left = [];
+            $previous = [];
             foreach ($run->assets()->whereNotIn('assets.id', $assets->pluck('id'))->get() as $gone) {
                 $left[$gone->id] = (string) $gone->asset_tag;
             }
@@ -235,6 +236,7 @@ class DisposalRuns
                     continue;
                 }
 
+                $previous[$asset->id] = (int) $asset->status_id;
                 if ($kind !== null) {
                     if (! $final[$kind]) {
                         throw new InvalidArgumentException(trans('admin/deployments/general.disposal_no_final_status', [
@@ -258,11 +260,83 @@ class DisposalRuns
 
             DB::table('disposal_run_assets')->where('disposal_run_id', $run->id)
                 ->update(['picked_up' => false, 'updated_at' => now()]);
-            DB::table('disposal_run_assets')->where('disposal_run_id', $run->id)
-                ->whereIn('asset_id', $went)->update(['picked_up' => true]);
+            foreach ($went as $assetId) {
+                DB::table('disposal_run_assets')->where('disposal_run_id', $run->id)->where('asset_id', $assetId)
+                    ->update(['picked_up' => true, 'previous_status_id' => $previous[$assetId]]);
+            }
             $run->update(['status' => 'picked_up', 'picked_up_at' => $date, 'picked_up_by' => $user->id]);
 
             return ['picked_up' => count($went), 'left' => array_values($left)];
+        });
+    }
+
+    /**
+     * Take back a pickup recorded by mistake. Each device that went gets the
+     * status it had and loses its date out, and the run is open again. One
+     * changed since, or given another date out, is left alone and listed.
+     *
+     * @return array{restored: int, left: array<int, string>}
+     */
+    public function undoPickedUp(DisposalRun $run, User $user): array
+    {
+        return DB::transaction(function () use ($run, $user) {
+            $run = DisposalRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
+            if ($run->status !== 'picked_up') {
+                throw new InvalidArgumentException(trans('admin/deployments/general.disposal_not_picked_up'));
+            }
+
+            $date = $run->picked_up_at?->toDateString();
+            $restored = 0;
+            $left = [];
+            foreach ($run->assets()->wherePivot('picked_up', true)->orderBy('asset_tag')->get() as $went) {
+                $asset = Asset::whereKey($went->id)->lockForUpdate()->first();
+                $previous = $went->getRelationValue('pivot')?->getAttribute('previous_status_id');
+                if (! $asset || ! $previous || substr((string) $asset->decommission_date, 0, 10) !== $date) {
+                    $left[] = (string) $went->asset_tag;
+
+                    continue;
+                }
+                $asset->status_id = (int) $previous;
+                $asset->decommission_date = null;
+                if (! $asset->save()) {
+                    throw new InvalidArgumentException($asset->asset_tag.': '.$asset->getErrors()->first());
+                }
+                $this->storage->log($asset->id, trans('admin/deployments/general.disposal_log_undone', ['id' => $run->id]));
+                $restored++;
+            }
+
+            DB::table('disposal_run_assets')->where('disposal_run_id', $run->id)
+                ->update(['picked_up' => null, 'previous_status_id' => null, 'updated_at' => now()]);
+            $run->forceFill(['picked_up_at' => null, 'picked_up_by' => null]);
+            $run->status = $run->scheduled_date ? 'scheduled' : 'open';
+            $run->save();
+
+            return ['restored' => $restored, 'left' => $left];
+        });
+    }
+
+    /** Open a cancelled run again, unless one of its devices has gone on another run since. */
+    public function reopen(DisposalRun $run): void
+    {
+        DB::transaction(function () use ($run) {
+            $run = DisposalRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
+            if ($run->status !== 'cancelled') {
+                throw new InvalidArgumentException(trans('admin/deployments/general.disposal_not_cancelled'));
+            }
+
+            $elsewhere = DB::table('disposal_run_assets')
+                ->join('disposal_runs', 'disposal_runs.id', '=', 'disposal_run_assets.disposal_run_id')
+                ->join('assets', 'assets.id', '=', 'disposal_run_assets.asset_id')
+                ->whereIn('disposal_runs.status', DisposalRun::OPEN_STATUSES)
+                ->where('disposal_runs.id', '!=', $run->id)
+                ->whereIn('disposal_run_assets.asset_id', $run->assets()->pluck('assets.id'))
+                ->pluck('assets.asset_tag');
+            if ($elsewhere->isNotEmpty()) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.disposal_reopen_elsewhere', ['tags' => $elsewhere->implode(', ')]));
+            }
+
+            $run->status = $run->scheduled_date ? 'scheduled' : 'open';
+            $run->save();
         });
     }
 

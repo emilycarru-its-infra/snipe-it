@@ -13,7 +13,8 @@
 <style>
     .rc-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
     .rc-line { display: flex; align-items: center; gap: 6px; }
-    .rc-set { display: flex; align-items: center; gap: 6px; flex: 0 0 128px; width: 128px; }
+    .rc-set { display: flex; align-items: center; gap: 6px; flex: 0 0 176px; width: 176px; }
+    .rc-set .rc-clip { max-width: 112px; }
     .rc-blank { visibility: hidden; }
     .rc-line .rc-held { width: auto; max-width: 280px; height: 26px; padding: 2px 6px; }
     #reconciliation th, #reconciliation td { vertical-align: middle; white-space: nowrap; }
@@ -100,6 +101,8 @@
                 <h4 class="modal-title" id="rc-modal-title"></h4>
             </div>
             <div class="modal-body">
+                <p id="rc-summary" class="text-muted"></p>
+                <p id="rc-missing" class="text-warning" style="display:none;">{{ trans('admin/deployments/general.recon_missing_warning') }}</p>
                 <div data-rc-input="location">
                     <label for="rc-location">{{ trans('admin/deployments/general.recon_found_location') }}</label>
                     <select id="rc-location" class="form-control">
@@ -112,7 +115,7 @@
                     <label for="rc-status">{{ trans('admin/deployments/general.recon_found_status') }}</label>
                     <select id="rc-status" class="form-control">
                         @foreach ($allStatuses as $status)
-                            <option value="{{ $status->id }}">{{ $status->name }}</option>
+                            <option value="{{ $status->id }}" @if (in_array((int) $status->id, $missingStatusIds, true)) data-missing="1" @endif>{{ $status->name }}</option>
                         @endforeach
                     </select>
                 </div>
@@ -136,6 +139,8 @@ document.addEventListener('DOMContentLoaded', function () {
     var csrf = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
     var failed = @json(trans('admin/deployments/general.recon_failed'));
     var pendingChange = null;
+    var changeText = @json(trans('admin/deployments/general.recon_change_summary'));
+    var fieldNames = @json(['location' => trans('general.location'), 'status' => trans('general.status')]);
 
     function count(state, delta) {
         var el = box.querySelector('[data-rc-count="' + state + '"]');
@@ -193,8 +198,28 @@ document.addEventListener('DOMContentLoaded', function () {
         var input = document.getElementById('rc-' + field);
         input.value = field === 'notes' ? '' : button.getAttribute('data-expected');
         document.getElementById('rc-notes').required = field === 'notes';
+        summarize();
         $('#rc-modal').modal('show');
     }
+
+    // Says exactly what saving will do, before it is done.
+    function summarize() {
+        var summary = document.getElementById('rc-summary');
+        var missing = document.getElementById('rc-missing');
+        missing.style.display = 'none';
+        if (! pendingChange || pendingChange.field === 'notes') { summary.textContent = ''; return; }
+        var select = document.getElementById('rc-' + pendingChange.field);
+        var picked = select.selectedOptions[0];
+        summary.textContent = changeText
+            .replace(':tag', pendingChange.button.getAttribute('data-device'))
+            .replace(':field', fieldNames[pendingChange.field].toLowerCase())
+            .replace(':from', pendingChange.button.getAttribute('data-current'))
+            .replace(':to', picked ? picked.textContent.trim() : '');
+        if (picked && picked.getAttribute('data-missing')) { missing.style.display = ''; }
+    }
+    ['rc-location', 'rc-status'].forEach(function (id) {
+        document.getElementById(id).addEventListener('change', summarize);
+    });
 
     box.addEventListener('click', function (e) {
         var button = e.target.closest('button');
@@ -204,8 +229,11 @@ document.addEventListener('DOMContentLoaded', function () {
             if (! confirm(held.getAttribute('data-confirm'))) { return; }
             post(button, button.getAttribute('data-url'), { asset_id: parseInt(held.value, 10) });
         } else if (button.classList.contains('rc-different')) {
+            if (! confirm(held.getAttribute('data-checkin-confirm'))) { return; }
             window.location.href = held.getAttribute('data-checkin');
         } else if (button.classList.contains('rc-post')) {
+            var question = button.getAttribute('data-confirm');
+            if (question && ! confirm(question)) { return; }
             post(button, button.getAttribute('data-url'), JSON.parse(button.getAttribute('data-body')));
         } else if (button.classList.contains('rc-change')) {
             ask(button, button.getAttribute('data-field'));

@@ -544,4 +544,134 @@ class InventoryReconciliationTest extends TestCase
             ->where('note', 'like', 'Inventory reconciliation%')->orderBy('id')->pluck('created_by')->all();
         $this->assertEquals([$this->admin->id, $other->id], $logged);
     }
+
+    private function undo(InventoryCheck $check, string $field)
+    {
+        return $this->actingAs($this->admin, 'web')->postJson(route('deployments.checks.undo', $check), ['field' => $field]);
+    }
+
+    public function test_undo_takes_back_one_confirmation_and_the_change_it_made()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $other = Location::factory()->create(['name' => 'Room B']);
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'location', $other->id, $this->room->id)->assertOk();
+        $this->confirm($check, 'status', $this->active->id, $this->active->id)->assertOk()->assertJson(['done' => true]);
+        $this->assertEquals($other->id, $asset->fresh()->rtd_location_id);
+
+        $this->undo($check, 'location')->assertOk()->assertJson(['done' => false]);
+
+        $check->refresh();
+        $this->assertEquals($this->room->id, $asset->fresh()->rtd_location_id);
+        $this->assertNull($check->location_confirmed_at);
+        $this->assertNotNull($check->status_confirmed_at, 'the status confirmation stays');
+        $this->assertContains('Inventory reconciliation (December 2026): location confirmation undone.', $this->notes($asset));
+
+        $this->undo($check, 'location')->assertStatus(422);
+    }
+
+    public function test_undo_puts_back_a_device_marked_missing()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $missing = $this->pendingStatus('Missing');
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'status', $missing->id, $this->active->id)->assertOk()->assertJson(['done' => true]);
+
+        $this->undo($check, 'status')->assertOk()->assertJson(['done' => false]);
+
+        $asset->refresh();
+        $this->assertEquals($this->active->id, $asset->status_id);
+        $this->assertEquals($this->room->id, $asset->rtd_location_id);
+        $this->assertEquals($this->room->id, $asset->location_id);
+    }
+
+    public function test_undo_puts_back_the_staging_room()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $item = $this->stagedItem($asset);
+        $item->update(['storage_location_id' => $this->room->id]);
+        $other = Location::factory()->create(['name' => 'Room B']);
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'location', $other->id, $this->room->id)->assertOk();
+        $this->assertEquals($other->id, $item->fresh()->storage_location_id);
+
+        $this->undo($check, 'location')->assertOk();
+
+        $this->assertEquals($this->room->id, $item->fresh()->storage_location_id);
+    }
+
+    public function test_undo_refuses_when_the_device_changed_since()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $other = Location::factory()->create(['name' => 'Room B']);
+        $third = Location::factory()->create(['name' => 'Room C']);
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'location', $other->id, $this->room->id)->assertOk();
+        Asset::whereKey($asset->id)->update(['rtd_location_id' => $third->id, 'location_id' => $third->id]);
+
+        $this->undo($check, 'location')->assertStatus(422);
+
+        $this->assertEquals($third->id, $asset->fresh()->rtd_location_id);
+        $this->assertNotNull($check->fresh()->location_confirmed_at);
+    }
+
+    public function test_undo_of_a_plain_confirmation_only_reopens_it()
+    {
+        $asset = $this->shelfAsset('SHELF-1');
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+        $this->confirm($check, 'status', $this->active->id, $this->active->id)->assertOk();
+        // An unrelated edit since does not block an undo that changes nothing.
+        Asset::whereKey($asset->id)->update(['rtd_location_id' => Location::factory()->create()->id]);
+
+        $this->undo($check, 'status')->assertOk();
+
+        $this->assertNull($check->fresh()->status_confirmed_at);
+        $this->assertEquals($this->active->id, $asset->fresh()->status_id);
+    }
+
+    public function test_undo_of_the_same_monitor_gives_back_the_serial()
+    {
+        $held = Asset::factory()->create(['serial' => 'label-serial']);
+        $this->reportDisplay('reported-serial', [$held->id])->assertOk();
+        $check = InventoryCheck::where('kind', 'display')->firstOrFail();
+        $this->actingAs($this->admin, 'web')->postJson(route('deployments.checks.same', $check), ['asset_id' => $held->id])->assertOk();
+
+        $this->undo($check, 'display')->assertOk()->assertJson(['done' => false]);
+
+        $this->assertSame('label-serial', $held->fresh()->serial);
+        $this->assertNull($check->fresh()->asset_id);
+    }
+
+    public function test_a_closed_display_check_can_be_reopened()
+    {
+        $this->reportDisplay('reported-serial');
+        $check = InventoryCheck::where('kind', 'display')->firstOrFail();
+        $this->actingAs($this->admin, 'web')->postJson(route('deployments.checks.close', $check), ['notes' => 'Gone'])->assertOk();
+
+        $this->undo($check, 'display')->assertOk()->assertJson(['done' => false]);
+    }
+
+    public function test_undo_works_over_the_api_and_every_button_asks_first()
+    {
+        $this->shelfAsset('SHELF-1');
+        $this->startRound();
+        $check = InventoryCheck::firstOrFail();
+
+        $this->actingAs($this->admin, 'web')->get(route('deployments.storage.reconciliation'))
+            ->assertOk()->assertSee('Confirm that the status of SHELF-1 is Active?');
+
+        $this->confirm($check, 'status', $this->active->id, $this->active->id)->assertOk();
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.checks.index'))
+            ->assertJsonPath('payload.rows.0.undoable', ['status']);
+        $this->actingAs($this->admin, 'web')->get(route('deployments.storage.reconciliation'))
+            ->assertSee('Undo the status confirmation for SHELF-1');
+
+        $this->actingAsForApi($this->admin)->postJson(route('api.deployments.checks.undo', $check), ['field' => 'status'])->assertOk();
+        $this->assertNull($check->fresh()->status_confirmed_at);
+    }
 }

@@ -69,6 +69,15 @@ class InventoryChecksController extends Controller
         return $this->answer(fn () => $this->reconciliation->reopen($check), $check);
     }
 
+    public function undo(Request $request, InventoryCheck $check): JsonResponse
+    {
+        $this->authorize('deployments.edit');
+
+        $field = $request->validate(['field' => 'required|in:location,status,display'])['field'];
+
+        return $this->answer(fn () => $this->reconciliation->undo($check, $field, $request->user()), $check);
+    }
+
     public function sameDisplay(Request $request, InventoryCheck $check): JsonResponse
     {
         $this->authorize('deployments.edit');
@@ -142,6 +151,7 @@ class InventoryChecksController extends Controller
             'display' => $check->kind === InventoryCheck::DISPLAY ? $check->details : null,
             'last_reported_at' => $check->last_reported_at?->toIso8601String(),
             'notes' => $check->notes,
+            'undoable' => $row['undoable'],
             'completed_at' => $check->completed_at?->toIso8601String(),
         ];
     }

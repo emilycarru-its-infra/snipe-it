@@ -63,6 +63,16 @@
                 </form>
             </div>
         @else
+            @can('deployments.edit')
+                @if (in_array($run->status, ['picked_up', 'cancelled'], true))
+                    <form method="POST" class="dr-bar" style="margin-bottom:10px;"
+                          action="{{ route($run->status === 'picked_up' ? 'disposal-runs.undo-picked-up' : 'disposal-runs.reopen', $run) }}"
+                          onsubmit="return confirm({{ \Illuminate\Support\Js::from(trans('admin/deployments/general.'.($run->status === 'picked_up' ? 'disposal_confirm_undo' : 'disposal_confirm_reopen'))) }});">
+                        @csrf
+                        <button type="submit" class="btn btn-sm btn-default">{{ trans('admin/deployments/general.'.($run->status === 'picked_up' ? 'disposal_undo' : 'disposal_reopen')) }}</button>
+                    </form>
+                @endif
+            @endcan
             <div class="dr-bar">
                 @foreach (['collector', 'reference', 'scheduled_window', 'notes'] as $field)
                     @if ($run->{$field})
@@ -101,7 +111,8 @@
                                     <span class="label label-warning">{{ trans('admin/deployments/general.disposal_checked_out') }}</span>
                                 @endif
                                 @can('deployments.edit')
-                                    <form method="POST" action="{{ route('disposal-runs.remove', [$run, $asset->id]) }}" style="display:inline;">
+                                    <form method="POST" action="{{ route('disposal-runs.remove', [$run, $asset->id]) }}" style="display:inline;"
+                                          onsubmit="return confirm({{ \Illuminate\Support\Js::from(trans('admin/deployments/general.disposal_confirm_remove', ['tag' => $asset->asset_tag])) }});">
                                         @csrf
                                         @method('DELETE')
                                         <button type="submit" class="btn btn-xs btn-default">{{ trans('admin/deployments/general.disposal_remove') }}</button>
@@ -118,7 +129,8 @@
 
 @can('deployments.edit')
     @if ($available->isNotEmpty())
-        <form method="POST" action="{{ route('disposal-runs.add', $run) }}" class="box box-default">
+        <form method="POST" action="{{ route('disposal-runs.add', $run) }}" class="box box-default"
+              onsubmit="var n = this.querySelectorAll('input[name=&quot;asset_ids[]&quot;]:checked').length; return n > 0 && confirm({{ \Illuminate\Support\Js::from(trans('admin/deployments/general.disposal_confirm_add')) }}.replace(':count', n));">
             @csrf
             <div class="box-header with-border dr-bar">
                 <h3 class="box-title">{{ trans('admin/deployments/general.disposal_available', ['count' => $available->count()]) }}</h3>

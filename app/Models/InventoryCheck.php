@@ -13,6 +13,7 @@ use Illuminate\Support\Carbon;
  *
  * @property string $kind
  * @property array<string, mixed>|null $details
+ * @property array<string, mixed>|null $undo
  * @property Carbon|null $location_confirmed_at
  * @property Carbon|null $status_confirmed_at
  * @property Carbon|null $last_reported_at
@@ -39,6 +40,7 @@ class InventoryCheck extends Model
         'status_confirmed_by',
         'serial',
         'details',
+        'undo',
         'last_reported_at',
         'notes',
         'completed_at',
@@ -49,6 +51,7 @@ class InventoryCheck extends Model
         'location_id' => 'integer',
         'status_id' => 'integer',
         'details' => 'array',
+        'undo' => 'array',
         'location_confirmed_at' => 'datetime',
         'status_confirmed_at' => 'datetime',
         'last_reported_at' => 'datetime',
