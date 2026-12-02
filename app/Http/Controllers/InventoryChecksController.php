@@ -51,6 +51,16 @@ class InventoryChecksController extends Controller
         return $this->answer(fn () => $this->reconciliation->reopen($check), $check);
     }
 
+    /** Take back one confirmation, or a display answer. */
+    public function undo(Request $request, InventoryCheck $check): JsonResponse
+    {
+        $this->authorize('deployments.edit');
+
+        $field = $request->validate(['field' => 'required|in:location,status,display'])['field'];
+
+        return $this->answer(fn () => $this->reconciliation->undo($check, $field, $request->user()), $check);
+    }
+
     public function sameDisplay(Request $request, InventoryCheck $check): JsonResponse
     {
         $this->authorize('deployments.edit');

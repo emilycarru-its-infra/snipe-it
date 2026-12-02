@@ -603,6 +603,7 @@ class DeploymentsController extends Controller
             'checkPage' => $page,
             'allLocations' => Location::orderBy('name')->get(['id', 'name']),
             'allStatuses' => Statuslabel::orderBy('name')->get(['id', 'name']),
+            'missingStatusIds' => \App\Services\Settings\Preferences::statusIds('status.missing'),
         ];
     }
 

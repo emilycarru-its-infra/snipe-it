@@ -125,6 +125,32 @@ class DisposalRunsController extends Controller
         });
     }
 
+    /** Take back a pickup recorded by mistake. */
+    public function undoPickedUp(Request $request, DisposalRun $run): RedirectResponse
+    {
+        $this->authorize('deployments.edit');
+
+        return $this->attempt($run, function (RedirectResponse $redirect) use ($request, $run) {
+            $result = $this->runs->undoPickedUp($run, $request->user());
+            if ($result['left']) {
+                $redirect->with('warning', trans('admin/deployments/general.disposal_undo_left', ['tags' => implode(', ', $result['left'])]));
+            }
+
+            return $redirect->with('success', trans('admin/deployments/general.disposal_undone', ['count' => $result['restored']]));
+        });
+    }
+
+    public function reopen(DisposalRun $run): RedirectResponse
+    {
+        $this->authorize('deployments.edit');
+
+        return $this->attempt($run, function (RedirectResponse $redirect) use ($run) {
+            $this->runs->reopen($run);
+
+            return $redirect->with('success', trans('admin/deployments/general.disposal_reopened'));
+        });
+    }
+
     public function csv(DisposalRun $run): StreamedResponse
     {
         $this->authorize('deployments.view');

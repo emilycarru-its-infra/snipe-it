@@ -284,6 +284,8 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
             ->name('api.deployments.checks.displays');
         Route::post('checks/{check}/confirm', [Api\InventoryChecksController::class, 'confirm'])
             ->name('api.deployments.checks.confirm');
+        Route::post('checks/{check}/undo', [Api\InventoryChecksController::class, 'undo'])
+            ->name('api.deployments.checks.undo');
         Route::post('checks/{check}/reopen', [Api\InventoryChecksController::class, 'reopen'])
             ->name('api.deployments.checks.reopen');
         Route::post('checks/{check}/same', [Api\InventoryChecksController::class, 'sameDisplay'])
@@ -358,6 +360,8 @@ Route::group(['prefix' => 'v1', 'middleware' => ['api', 'api-throttle:api']], fu
         Route::delete('{run}/assets/{asset}', [Api\DisposalRunsController::class, 'remove'])->whereNumber('asset')->name('api.disposal-runs.remove');
         Route::post('{run}/picked-up', [Api\DisposalRunsController::class, 'pickedUp'])->name('api.disposal-runs.picked-up');
         Route::post('{run}/cancel', [Api\DisposalRunsController::class, 'cancel'])->name('api.disposal-runs.cancel');
+        Route::post('{run}/undo-picked-up', [Api\DisposalRunsController::class, 'undoPickedUp'])->name('api.disposal-runs.undo-picked-up');
+        Route::post('{run}/reopen', [Api\DisposalRunsController::class, 'reopen'])->name('api.disposal-runs.reopen');
     });
 
     // GUI-editable toolbar — readable and writable by admins, so the

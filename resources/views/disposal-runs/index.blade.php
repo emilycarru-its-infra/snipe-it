@@ -12,7 +12,8 @@
 
 @include('disposal-runs._style')
 
-<form method="POST" action="{{ route('disposal-runs.store') }}" class="box box-default">
+<form method="POST" action="{{ route('disposal-runs.store') }}" class="box box-default"
+      onsubmit="var n = this.querySelectorAll('input[name=&quot;asset_ids[]&quot;]:checked').length; return n > 0 && confirm({{ \Illuminate\Support\Js::from(trans('admin/deployments/general.disposal_confirm_start')) }}.replace(':count', n));">
     @csrf
     <div class="box-header with-border dr-bar">
         <h3 class="box-title">{{ trans('admin/deployments/general.disposal_waiting', ['count' => $waiting->count()]) }}</h3>

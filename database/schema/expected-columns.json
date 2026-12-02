@@ -702,6 +702,7 @@
         "disposal_run_id",
         "id",
         "picked_up",
+        "previous_status_id",
         "updated_at"
     ],
     "disposal_runs": [
@@ -867,6 +868,7 @@
         "status_confirmed_at",
         "status_confirmed_by",
         "status_id",
+        "undo",
         "updated_at"
     ],
     "kits": [
