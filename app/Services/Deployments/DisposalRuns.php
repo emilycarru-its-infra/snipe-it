@@ -279,7 +279,7 @@ class DisposalRuns
      */
     public function undoPickedUp(DisposalRun $run, User $user): array
     {
-        return DB::transaction(function () use ($run, $user) {
+        return DB::transaction(function () use ($run) {
             $run = DisposalRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
             if ($run->status !== 'picked_up') {
                 throw new InvalidArgumentException(trans('admin/deployments/general.disposal_not_picked_up'));
