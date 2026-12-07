@@ -16,7 +16,11 @@ use InvalidArgumentException;
 /**
  * Physical inventory reconciliation.
  *
- * A round lists every device the storage page shows when it starts. A
+ * A round is live: it lists what the storage page shows now. A device that
+ * arrives in storage while the newest round is open joins it, and an open
+ * check whose device has left storage (checked out, or gone to a wave) drops
+ * off the list until the device comes back. A finished check stays finished.
+ * A
  * storage check is done only when both its location and its status have been
  * reviewed in person and match the record. A value that changes before the
  * other half is confirmed has to be looked at again. A missing device has no
@@ -41,11 +45,27 @@ class InventoryReconciliation
      */
     public function start(string $round): int
     {
-        $ids = $this->storage->stagedItems()->pluck('asset_id')
+        return $this->add($round, $this->inStorageIds());
+    }
+
+    /**
+     * The ids of every device the storage page shows now.
+     *
+     * @return Collection<int, int>
+     */
+    public function inStorageIds(): Collection
+    {
+        return $this->storage->stagedItems()->pluck('asset_id')
             ->merge($this->storage->shelfAssets()->pluck('id'))
             ->filter()
-            ->unique();
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values();
+    }
 
+    /** @param  Collection<int, int>  $ids */
+    private function add(string $round, Collection $ids): int
+    {
         return $ids->filter(fn ($id) => InventoryCheck::firstOrCreate(
             ['round' => $round, 'asset_id' => $id],
             ['kind' => InventoryCheck::STORAGE],
@@ -71,20 +91,33 @@ class InventoryReconciliation
      */
     public function listing(string $state, string $kind, ?string $round): array
     {
+        $inStorage = $this->inStorageIds();
+        // Devices that reached storage after the newest round started join it.
+        if ($round !== null && $round === $this->rounds()->first()) {
+            $this->add($round, $inStorage);
+        }
+
         $base = InventoryCheck::query()
             ->where(fn ($q) => $q->where('kind', InventoryCheck::DISPLAY)
                 ->orWhere(fn ($q) => $q->where('kind', InventoryCheck::STORAGE)->where('round', $round)))
             ->when(in_array($kind, InventoryCheck::KINDS, true), fn ($q) => $q->where('kind', $kind));
+        // An open storage check counts only while its device is in storage.
+        $pending = fn ($q) => $q->pending()->where(fn ($q) => $q->where('kind', InventoryCheck::DISPLAY)
+            ->orWhereIn('asset_id', $inStorage));
+        $all = fn ($q) => $q->where(fn ($q) => $q->whereNotNull('completed_at')
+            ->orWhere('kind', InventoryCheck::DISPLAY)
+            ->orWhereIn('asset_id', $inStorage));
 
         $checks = (clone $base)
-            ->when($state === 'pending', fn ($q) => $q->pending())
+            ->when($state === 'pending', $pending)
             ->when($state === 'done', fn ($q) => $q->done())
+            ->when($state === 'all', $all)
             ->with(['asset.model', 'locationConfirmer', 'statusConfirmer', 'completer'])
             ->get();
 
         return [
             'rows' => $this->present($checks),
-            'pending' => (clone $base)->pending()->count(),
+            'pending' => $pending(clone $base)->count(),
             'done' => (clone $base)->done()->count(),
         ];
     }
@@ -178,12 +211,18 @@ class InventoryReconciliation
             ->keyBy('asset_id');
     }
 
-    /** Where the record says the device is: its staging room, or its own location. */
+    /**
+     * Where the record says the device is: its staging room, or its own
+     * location. A device on the shelf is in its storage room, or failing
+     * that wherever it was last put.
+     */
     public function currentLocationId(Asset $asset, ?DeploymentItem $staged): ?int
     {
         $id = $staged
             ? $staged->storageLocationId()
-            : ($asset->assigned_to ? $asset->location_id : $asset->rtd_location_id);
+            : ($asset->assigned_to
+                ? ($asset->location_id ?: $asset->rtd_location_id)
+                : ($asset->rtd_location_id ?: $asset->location_id));
 
         return $id ? (int) $id : null;
     }
@@ -201,6 +240,9 @@ class InventoryReconciliation
 
             if ($check->kind !== InventoryCheck::STORAGE || $check->isDone() || ! $asset) {
                 throw new InvalidArgumentException(trans('admin/deployments/general.recon_not_open'));
+            }
+            if (! $this->inStorageIds()->contains($asset->id)) {
+                throw new InvalidArgumentException(trans('admin/deployments/general.recon_left_storage'));
             }
 
             $staged = $this->stagedByAsset([$asset->id])->get($asset->id);

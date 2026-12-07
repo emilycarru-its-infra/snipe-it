@@ -482,6 +482,40 @@ class InventoryReconciliationTest extends TestCase
         $this->assertEquals($this->room->id, $asset->fresh()->rtd_location_id);
     }
 
+    public function test_the_round_is_live_as_devices_leave_and_join_storage()
+    {
+        $leaves = $this->shelfAsset('LEAVES-1');
+        $stays = $this->shelfAsset('STAYS-1');
+        $this->startRound();
+        $left = InventoryCheck::where('asset_id', $leaves->id)->firstOrFail();
+
+        Asset::whereKey($leaves->id)->update(['assigned_to' => $this->admin->id, 'assigned_type' => User::class, 'location_id' => null]);
+        $joins = $this->shelfAsset('JOINS-1');
+
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.checks.index', ['state' => 'all']))
+            ->assertJsonPath('payload.pending', 2)
+            ->assertJsonPath('payload.total', 2);
+        $this->assertEqualsCanonicalizing([$leaves->id, $stays->id, $joins->id], InventoryCheck::pluck('asset_id')->all());
+        $this->confirm($left, 'location', $this->room->id, $this->room->id)->assertStatus(422);
+
+        // Back on the shelf, the open check is on the list again.
+        Asset::whereKey($leaves->id)->update(['assigned_to' => null, 'assigned_type' => null]);
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.checks.index'))
+            ->assertJsonPath('payload.pending', 3);
+    }
+
+    public function test_a_shelf_device_with_no_storage_room_shows_where_it_was_put()
+    {
+        $elsewhere = Location::factory()->create(['name' => 'Room C']);
+        $asset = $this->shelfAsset('SHELF-1');
+        Asset::whereKey($asset->id)->update(['rtd_location_id' => null, 'location_id' => $elsewhere->id]);
+        $this->startRound();
+
+        $this->actingAsForApi($this->admin)->getJson(route('api.deployments.checks.index'))
+            ->assertJsonPath('payload.rows.0.location.id', $elsewhere->id);
+        $this->confirm(InventoryCheck::firstOrFail(), 'location', $elsewhere->id, $elsewhere->id)->assertOk();
+    }
+
     public function test_every_unallocated_arrival_is_in_storage_once()
     {
         $arrived = $this->pendingStatus('New (Arrived)');
