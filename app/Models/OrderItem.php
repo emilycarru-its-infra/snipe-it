@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Traits\RemembersQuotedQuantity;
 use App\Services\Leasing\OkayToPayEdits;
+use App\Services\Leasing\OkayToPayInventoryReceipt;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -256,6 +257,7 @@ class OrderItem extends Model
 
         $this->received_at = now();
         $this->save();
+        app(OkayToPayInventoryReceipt::class)->captureLine($this);
 
         // Closing an order that was delivered long ago is bookkeeping, not a
         // delivery: the ink was used up years back, and bumping stock now would
@@ -266,6 +268,23 @@ class OrderItem extends Model
         }
 
         return true;
+    }
+
+    /**
+     * A person receiving this line: marks it received if it is not, and for a
+     * line with no device records that every billed unit arrived. Invoicing
+     * marks such a line received by itself, so this is how a person confirms
+     * it for an OK to pay. Receiving it again moves no stock.
+     */
+    public function confirmReceived(bool $adjustStock = true): bool
+    {
+        if ($this->markReceived($adjustStock)) {
+            return true;
+        }
+
+        app(OkayToPayInventoryReceipt::class)->captureLine($this);
+
+        return false;
     }
 
     /**

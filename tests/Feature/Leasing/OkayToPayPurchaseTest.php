@@ -30,12 +30,14 @@ use App\Services\Leasing\OkayToPayEdits;
 use App\Services\Leasing\OkayToPayFlow;
 use App\Services\Leasing\OkayToPayFlowEvidence;
 use App\Services\Leasing\OkayToPayHistory;
+use App\Services\Leasing\OkayToPayInventoryReceipt;
 use App\Services\Settings\Preferences;
 use App\Services\SupplierAccounts;
 use App\Services\Teams\TeamsNotifier;
 use Illuminate\Database\QueryException;
 use Illuminate\Mail\MailManager;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Mail;
@@ -251,6 +253,49 @@ class OkayToPayPurchaseTest extends TestCase
             $invoice->invoice_type = $type;
             $this->assertFalse(app(OkayToPay::class)->applies($invoice), $type);
         }
+    }
+
+    public function test_review_waits_in_the_queue_and_sends_only_once_approved(): void
+    {
+        config(['leasing.purchase_okp_mode' => 'review']);
+        $invoice = $this->accept($this->ingest($this->order()));
+        $this->assertSame(OkayToPay::QUEUED, $invoice->refresh()->okp_status);
+
+        $this->travel(2)->days();
+        $this->assertSame(0, $this->dispatchDue());
+        Mail::assertNothingOutgoing();
+
+        $actor = User::factory()->superuser()->create();
+        $this->actingAs($actor);
+        app(InvoiceApproval::class)->apply($invoice->refresh(), $actor, ['approval_status' => 'approved']);
+
+        $this->assertSame(1, $this->dispatchDue());
+        $this->assertSame(OkayToPay::SENT, $invoice->refresh()->okp_status);
+    }
+
+    public static function unknownModes(): array
+    {
+        return ['capitalised' => ['Review'], 'padded' => [' auto'], 'on' => ['on'], 'yes' => ['yes']];
+    }
+
+    #[DataProvider('unknownModes')]
+    public function test_an_unknown_purchase_mode_holds_instead_of_sending(string $mode): void
+    {
+        config(['leasing.purchase_okp_mode' => $mode]);
+        $this->assertSame('invalid', OkayToPayFlow::purchase()->mode());
+
+        $invoice = $this->ingest($this->order());
+        try {
+            $this->accept($invoice);
+            $this->fail('An acceptance was recorded under an unknown mode.');
+        } catch (ValidationException $e) {
+            $this->assertStringContainsString('mode setting is not valid', $e->getMessage());
+        }
+        $this->travel(2)->days();
+
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+        Mail::assertNothingOutgoing();
     }
 
     public function test_the_code_default_is_off(): void
@@ -1095,6 +1140,94 @@ class OkayToPayPurchaseTest extends TestCase
         app(OkayToPay::class)->consider($invoice->refresh());
 
         $this->assertSame([], app(OkayToPay::class)->mismatches($invoice, requireAcceptance: false));
+        $this->assertNull(app(OkayToPayAcceptance::class)->latest($invoice));
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+    }
+
+    /** A received device and a nine-cable line, billed on one invoice. */
+    private function invoiceWithCables(): array
+    {
+        config(['leasing.purchase_okp_acceptance_mode' => 'inventory']);
+        $ordered = Statuslabel::factory()->pending()->create(['name' => 'New (Ordered)']);
+        $received = Statuslabel::factory()->pending()->create(['name' => 'New (Inventoried)']);
+        $asset = Asset::factory()->create(['status_id' => $ordered->id]);
+        $order = $this->order();
+        $invoice = $this->ingest($order, asset: $asset, invoice: ['subtotal' => 190, 'tax_gst' => 9.5, 'total' => 199.5]);
+        $line = $invoice->items()->first()->replicate();
+        $line->forceFill(['item_type' => null, 'item_id' => null, 'description' => 'Cable', 'quantity' => 9, 'unit_cost' => 10])->save();
+
+        $this->actingAs(User::factory()->superuser()->create(), 'web');
+        $asset->update(['status_id' => $received->id]);
+
+        return [$order, $invoice->refresh(), $line->refresh()];
+    }
+
+    public function test_an_accessory_line_counts_once_a_person_confirms_every_billed_unit(): void
+    {
+        [$order, $invoice, $line] = $this->invoiceWithCables();
+        $this->assertNotNull($line->received_at);
+        app(OkayToPay::class)->consider($invoice);
+        $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
+
+        $this->post(route('orders.items.receive', ['order' => $order->id, 'item' => $line->id]))->assertRedirect();
+        app(OkayToPay::class)->consider($invoice->refresh());
+
+        $acceptance = app(OkayToPayAcceptance::class)->latest($invoice);
+        $this->assertSame('accept', $acceptance?->decision);
+        $this->assertStringStartsWith('inventory-receipt-v1:', (string) $acceptance->acceptance_reference);
+        $this->assertSame(OkayToPay::QUEUED, $invoice->refresh()->okp_status);
+    }
+
+    public function test_receiving_a_confirmed_line_again_moves_no_stock_and_keeps_the_receipt_date(): void
+    {
+        [$order, , $line] = $this->invoiceWithCables();
+        $before = $line->received_at->format('Y-m-d H:i:s');
+
+        $this->travel(1)->hours();
+        $this->post(route('orders.items.receive', ['order' => $order->id, 'item' => $line->id]))->assertRedirect();
+
+        $this->assertSame($before, $line->refresh()->received_at->format('Y-m-d H:i:s'));
+        $this->assertSame(1, Actionlog::where('item_type', Order::class)->where('item_id', $order->id)
+            ->where('log_meta', 'like', '%inventory-line-receipt-v1%')->count());
+    }
+
+    public function test_a_line_changed_after_its_confirmation_needs_confirming_again(): void
+    {
+        [$order, $invoice, $line] = $this->invoiceWithCables();
+        $this->post(route('orders.items.receive', ['order' => $order->id, 'item' => $line->id]))->assertRedirect();
+        $line->refresh()->forceFill(['description' => 'Cable, 2 m'])->save();
+        app(OkayToPay::class)->consider($invoice->refresh());
+
+        $this->assertTrue(app(OkayToPayInventoryReceipt::class)->lineNeedsConfirmation($line->refresh()));
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertNull(OkayToPayDelivery::where('invoice_id', $invoice->id)->first());
+    }
+
+    public function test_receiving_a_line_again_by_itself_leaves_an_earlier_confirmation_behind(): void
+    {
+        [$order, $invoice, $line] = $this->invoiceWithCables();
+        $this->post(route('orders.items.receive', ['order' => $order->id, 'item' => $line->id]))->assertRedirect();
+        $this->post(route('orders.items.unreceive', ['order' => $order->id, 'item' => $line->id]))->assertRedirect();
+
+        Auth::forgetGuards();
+        $this->travel(1)->minutes();
+        $line->refresh()->markReceived();
+        app(OkayToPay::class)->consider($invoice->refresh());
+
+        $this->assertTrue(app(OkayToPayInventoryReceipt::class)->lineNeedsConfirmation($line->refresh()));
+        $this->assertSame(0, $this->dispatchDue());
+        $this->assertNull(OkayToPayDelivery::where('invoice_id', $invoice->id)->first());
+    }
+
+    public function test_a_service_key_cannot_confirm_an_accessory_line(): void
+    {
+        [$order, $invoice, $line] = $this->invoiceWithCables();
+        Auth::forgetGuards();
+
+        $this->actingAsForApi(User::factory()->superuser()->create())
+            ->postJson(route('api.orders.receive', $order->id), ['items' => [$line->id]])->assertOk();
+        app(OkayToPay::class)->consider($invoice->refresh());
+
         $this->assertNull(app(OkayToPayAcceptance::class)->latest($invoice));
         $this->assertSame(OkayToPay::HELD, $invoice->refresh()->okp_status);
     }

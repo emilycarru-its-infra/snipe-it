@@ -517,6 +517,14 @@
                             </td>
                             @can('update', \App\Models\Order::class)
                                 <td class="text-right text-nowrap">
+                                    @if ($lineItem->received_at && app(\App\Services\Leasing\OkayToPayInventoryReceipt::class)->lineNeedsConfirmation($lineItem))
+                                        <form method="post" action="{{ route('orders.items.receive', ['order' => $order->id, 'item' => $lineItem->id]) }}" style="display:inline-block">
+                                            {{ csrf_field() }}
+                                            <button type="submit" class="btn btn-sm btn-success" data-tooltip="true" title="{{ trans('admin/orders/general.confirm_received', ['quantity' => (int) $lineItem->quantity]) }}" aria-label="{{ trans('admin/orders/general.confirm_received', ['quantity' => (int) $lineItem->quantity]) }}">
+                                                <i class="fas fa-clipboard-check" aria-hidden="true"></i>
+                                            </button>
+                                        </form>
+                                    @endif
                                     @if ($lineItem->received_at)
                                         <form method="post" action="{{ route('orders.items.unreceive', ['order' => $order->id, 'item' => $lineItem->id]) }}" style="display:inline-block">
                                             {{ csrf_field() }}

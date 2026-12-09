@@ -698,6 +698,13 @@ class OrdersController extends Controller
             ), 200);
         }
 
+        // A named line that invoicing already marked received is still
+        // confirmed by the person naming it, so an OK to pay can count it.
+        if ($named !== null) {
+            $order->items()->whereIn('id', $named)->whereNotNull('received_at')->get()
+                ->each(fn (OrderItem $item) => $item->confirmReceived($adjustStock));
+        }
+
         $lines = $order->items()
             ->when($named !== null, fn ($query) => $query->whereIn('id', $named))
             ->whereNull('received_at')

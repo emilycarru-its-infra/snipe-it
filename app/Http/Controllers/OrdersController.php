@@ -470,7 +470,7 @@ class OrdersController extends Controller
         $this->authorize('update', Order::class);
 
         if ((int) $item->order_id === (int) $order->id) {
-            $item->markReceived();
+            $item->confirmReceived();
         }
 
         return redirect()->route('orders.show', $order)->with('success', trans('admin/orders/message.item.receive_success'));
