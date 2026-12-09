@@ -1207,14 +1207,30 @@
         "completed_at",
         "error",
         "fingerprint",
+        "flow",
         "id",
         "invoice_id",
         "invoice_key",
+        "lessor_id",
         "payload",
         "payload_digest",
         "recipients",
         "routing_digest",
         "status"
+    ],
+    "okay_to_pay_flows": [
+        "created_at",
+        "flow",
+        "id",
+        "invoice_id",
+        "invoice_key",
+        "lessor_id"
+    ],
+    "okay_to_pay_identities": [
+        "created_at",
+        "id",
+        "invoice_id",
+        "invoice_key"
     ],
     "okay_to_pay_legacy_settlements": [
         "created_at",
@@ -1225,6 +1241,9 @@
         "reason",
         "snapshot",
         "supplier_id"
+    ],
+    "okay_to_pay_locks": [
+        "name"
     ],
     "order_invoices": [
         "ap_paid_amount",

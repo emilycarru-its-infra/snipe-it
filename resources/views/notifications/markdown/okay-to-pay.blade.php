@@ -5,14 +5,15 @@
 
 {{ trans('mail.okay_to_pay_greeting') }}
 
-{{ trans('mail.okay_to_pay_intro', [
+{{ trans(($purchase ?? false) ? 'mail.okay_to_pay_purchase_intro' : 'mail.okay_to_pay_intro', [
+    'purchase_order' => $purchase_order ?? '',
     'supplier' => $supplier->name ?? '',
     'invoice' => $invoice->invoice_number,
     'date' => optional($invoice->invoice_date)->toDateString() ?: '—',
     'schedule' => $schedule ?: '—',
 ]) }}
 
-**{{ trans('mail.okay_to_pay_ok', ['invoice' => $invoice->invoice_number, 'total' => $amounts['total']]) }}**
+**{{ trans(($purchase ?? false) ? 'mail.okay_to_pay_purchase_ok' : 'mail.okay_to_pay_ok', ['purchase_order' => $purchase_order ?? '', 'invoice' => $invoice->invoice_number, 'total' => $amounts['total']]) }}**
 
 <x-mail::table>
 

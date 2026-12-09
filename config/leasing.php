@@ -152,6 +152,34 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | OK to pay — our own accounts payable, for purchases
+    |--------------------------------------------------------------------------
+    |
+    | The same sign-off for an invoice on a purchase account, which we pay
+    | ourselves. Same meanings as the lessor's settings above, but kept
+    | entirely apart: nothing here falls back to them. Every recipient must be
+    | on one of the internal domains below. Off, or with no cutoff, no
+    | purchase invoice is considered. With no recipient, or a setting that
+    | is not valid, each is held.
+    |
+    */
+    // Purchase accounts whose invoices need this. An account also in
+    // okp_funding_accounts counts as a lease account, never a purchase.
+    'purchase_okp_funding_accounts' => ['purchase_admin', 'purchase_curriculum'],
+    'purchase_okp_group_by_order' => (bool) env('PURCHASE_OKP_GROUP_BY_ORDER', false),
+    'purchase_okp_mode' => env('PURCHASE_OKP_MODE', 'off'),
+    'purchase_okp_acceptance_mode' => env('PURCHASE_OKP_ACCEPTANCE_MODE', 'explicit'),
+    // Not cast to a number: that would turn a typing mistake into no wait.
+    'purchase_okp_review_hours' => env('PURCHASE_OKP_REVIEW_HOURS', 0),
+    'purchase_okp_teams_channel' => env('PURCHASE_OKP_TEAMS_CHANNEL', 'Procurement'),
+    'purchase_okp_invoices_from' => env('PURCHASE_OKP_INVOICES_FROM', ''),
+    'purchase_okp_to' => env('PURCHASE_OKP_TO', ''),
+    'purchase_okp_cc' => env('PURCHASE_OKP_CC', ''),
+    'purchase_okp_from_address' => env('PURCHASE_OKP_FROM_ADDRESS', ''),
+    'purchase_okp_from_name' => env('PURCHASE_OKP_FROM_NAME', ''),
+
+    /*
+    |--------------------------------------------------------------------------
     | Opening the next lease schedules — the quarterly email to the lessor
     |--------------------------------------------------------------------------
     |

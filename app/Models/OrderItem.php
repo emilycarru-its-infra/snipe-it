@@ -3,10 +3,14 @@
 namespace App\Models;
 
 use App\Models\Traits\RemembersQuotedQuantity;
+use App\Services\Leasing\OkayToPayEdits;
+use App\Services\Leasing\OkayToPayInventoryReceipt;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
+use Illuminate\Support\Facades\Lang;
+use Illuminate\Support\Str;
 
 /**
  * @property int|null $catalog_item_id
@@ -51,6 +55,17 @@ class OrderItem extends Model
         'quoted_quantity' => 'integer',
         'received_at' => 'datetime',
     ];
+
+    /** With whatever it changes on its invoice, or not at all. */
+    public function save(array $options = [])
+    {
+        return OkayToPayEdits::saving($this, fn () => parent::save($options));
+    }
+
+    public function delete()
+    {
+        return OkayToPayEdits::deleting($this, fn () => parent::delete());
+    }
 
     protected static function booted(): void
     {
@@ -186,9 +201,9 @@ class OrderItem extends Model
         }
 
         // "AssetModel" is a class name, not a word anyone uses.
-        $key = 'general.'.\Illuminate\Support\Str::snake(class_basename($this->item_type));
+        $key = 'general.'.Str::snake(class_basename($this->item_type));
 
-        return \Illuminate\Support\Facades\Lang::has($key) ? trans($key) : class_basename($this->item_type);
+        return Lang::has($key) ? trans($key) : class_basename($this->item_type);
     }
 
     public function isSoftCostOnly(): bool
@@ -242,6 +257,7 @@ class OrderItem extends Model
 
         $this->received_at = now();
         $this->save();
+        app(OkayToPayInventoryReceipt::class)->captureLine($this);
 
         // Closing an order that was delivered long ago is bookkeeping, not a
         // delivery: the ink was used up years back, and bumping stock now would
@@ -252,6 +268,23 @@ class OrderItem extends Model
         }
 
         return true;
+    }
+
+    /**
+     * A person receiving this line: marks it received if it is not, and for a
+     * line with no device records that every billed unit arrived. Invoicing
+     * marks such a line received by itself, so this is how a person confirms
+     * it for an OK to pay. Receiving it again moves no stock.
+     */
+    public function confirmReceived(bool $adjustStock = true): bool
+    {
+        if ($this->markReceived($adjustStock)) {
+            return true;
+        }
+
+        app(OkayToPayInventoryReceipt::class)->captureLine($this);
+
+        return false;
     }
 
     /**

@@ -20,9 +20,23 @@ class OkayToPayInventoryReceipt
 {
     private const SOURCE = 'inventory-receipt-v1';
 
+    /** A person confirming that every billed unit of a line with no device arrived. */
+    private const LINE_SOURCE = 'inventory-line-receipt-v1';
+
+    /**
+     * Whether any flow takes receipt from inventory actions. The action is
+     * recorded against the device, before it is known who pays its invoices.
+     */
     public function enabled(): bool
     {
-        return OkayToPay::setting('acceptance_mode') === 'inventory';
+        return collect(OkayToPayFlow::all())
+            ->contains(fn (OkayToPayFlow $flow) => $flow->setting('acceptance_mode') === 'inventory');
+    }
+
+    /** Whether this invoice's own flow takes receipt from inventory actions. */
+    public function enabledFor(OrderInvoice $invoice): bool
+    {
+        return OkayToPayFlow::for($invoice)->setting('acceptance_mode') === 'inventory';
     }
 
     public function received(Asset $asset): bool
@@ -92,10 +106,65 @@ class OkayToPayInventoryReceipt
         });
     }
 
+    /**
+     * Records that a person received every billed unit of an invoiced line
+     * with no device behind it: an accessory, a cable, a fee. Being invoiced
+     * marks such a line received on its own, which says nothing about what
+     * arrived, so only this confirmation counts towards automatic receipt.
+     * The record names the quantity and amounts it covered; any later change
+     * to the line, or receiving it again, leaves it behind.
+     */
+    public function captureLine(OrderItem $line): void
+    {
+        $actor = Auth::user();
+        if (! $this->enabled() || ! $actor instanceof User || $this->isDeviceLine($line)
+            || ! $line->isReceived() || ! $line->invoice_id || ! $line->order_id
+            || ! Gate::forUser($actor)->allows('update', Order::class)) {
+            return;
+        }
+
+        // Passport service keys and console/import jobs cannot attest on a person's behalf.
+        if (! Auth::guard('web')->user()?->is($actor) && ! Auth::guard('oidc')->user()?->is($actor)) {
+            return;
+        }
+
+        $log = new Actionlog;
+        $log->forceFill([
+            'item_type' => Order::class,
+            'item_id' => $line->order_id,
+            'created_by' => $actor->id,
+            'action_date' => now(),
+            'note' => 'Inventory receipt: all '.(int) $line->quantity.' billed of "'.$line->description.'" received in good order.',
+            'log_meta' => json_encode([self::LINE_SOURCE => [
+                'line' => (int) $line->id, 'old' => null, 'new' => $this->lineIdentity($line),
+            ]], JSON_THROW_ON_ERROR),
+        ]);
+        if (! $log->logaction('update')) {
+            return;
+        }
+
+        $invoiceId = (int) $line->invoice_id;
+        defer(function () use ($invoiceId) {
+            if ($invoice = OrderInvoice::find($invoiceId)) {
+                app(OkayToPay::class)->consider($invoice);
+            }
+        });
+    }
+
+    /** Whether a line still needs a person to confirm its receipt for automatic receipt to count it. */
+    public function lineNeedsConfirmation(OrderItem $line): bool
+    {
+        if ($this->isDeviceLine($line) || ! $line->isReceived() || ! $line->invoice || ! $this->enabledFor($line->invoice)) {
+            return false;
+        }
+
+        return $this->lineEvidence($line) === null;
+    }
+
     /** Also runs on later invoice ingest, so separate coverage invoices reuse actual receipt. */
     public function acceptIfReady(OrderInvoice $invoice): void
     {
-        if (! $this->enabled()) {
+        if (! $this->enabledFor($invoice)) {
             return;
         }
 
@@ -130,6 +199,17 @@ class OkayToPayInventoryReceipt
         $evidence = [];
         $serials = [];
         foreach ($invoice->items as $line) {
+            if (! $this->isDeviceLine($line)) {
+                // No device to look at: a person must have received every billed unit.
+                $log = $this->lineEvidence($line);
+                if (! $log || ! $this->actorMayAttest($log->adminuser, $invoice, fn (User $actor) => Gate::forUser($actor)->allows('update', Order::class))) {
+                    return;
+                }
+                $evidence[$log->id] = $log;
+
+                continue;
+            }
+
             $asset = $line->item;
             if (! $asset instanceof Asset || (int) $line->quantity !== 1 || ! $this->received($asset)) {
                 return;
@@ -145,12 +225,8 @@ class OkayToPayInventoryReceipt
             $log = Actionlog::where('item_type', Asset::class)->where('item_id', $asset->id)
                 ->where('log_meta', 'like', '%"'.self::SOURCE.'"%')->latest('id')->first();
             $facts = $log ? (json_decode($log->log_meta, true)[self::SOURCE]['new'] ?? null) : null;
-            $actor = $log?->adminuser;
-            if ($facts !== $this->identity($asset) || ! $actor instanceof User || $actor->deleted_at || ! $actor->activated
-                || ! $this->canReceive($actor, $asset)
-                || ((Setting::getSettings()?->full_multiple_companies_support == '1')
-                    && $actor->company_id !== null && ! $actor->isSuperUser()
-                    && (int) $actor->company_id !== (int) $invoice->order->company_id)) {
+            if ($facts !== $this->identity($asset)
+                || ! $this->actorMayAttest($log?->adminuser, $invoice, fn (User $actor) => $this->canReceive($actor, $asset))) {
                 return;
             }
             $evidence[$log->id] = $log;
@@ -174,6 +250,49 @@ class OkayToPayInventoryReceipt
             'receipt_reference' => self::SOURCE.': '.$reference,
             'acceptance_reference' => self::SOURCE.': inventoried, provisioned or active in good order; '.$reference,
         ], array_keys($evidence));
+    }
+
+    /** Lines linked to an asset keep the device rule; everything else needs a person's confirmation. */
+    private function isDeviceLine(OrderItem $line): bool
+    {
+        return $line->item_type === Asset::class;
+    }
+
+    /** The latest confirmation for this line, only while it still matches the line as it stands. */
+    private function lineEvidence(OrderItem $line): ?Actionlog
+    {
+        if (! $line->isReceived() || ! $line->order_id) {
+            return null;
+        }
+
+        $log = Actionlog::where('item_type', Order::class)->where('item_id', $line->order_id)
+            ->where('log_meta', 'like', '%"'.self::LINE_SOURCE.'"%')->orderByDesc('id')->get()
+            ->first(fn (Actionlog $log) => (int) (json_decode($log->log_meta, true)[self::LINE_SOURCE]['line'] ?? 0) === (int) $line->id);
+        $facts = $log ? (json_decode($log->log_meta, true)[self::LINE_SOURCE]['new'] ?? null) : null;
+
+        return $facts !== null && $facts === $this->lineIdentity($line) ? $log : null;
+    }
+
+    private function lineIdentity(OrderItem $line): array
+    {
+        return [
+            'invoice_id' => (int) $line->invoice_id,
+            'item_type' => $line->item_type,
+            'item_id' => $line->item_id === null ? null : (int) $line->item_id,
+            'description' => (string) $line->description,
+            'quantity' => (int) $line->quantity,
+            'unit_cost' => number_format((float) $line->unit_cost, 2, '.', ''),
+            'warranty_cost' => number_format((float) $line->warranty_cost, 2, '.', ''),
+            'received_at' => $line->received_at?->format('Y-m-d H:i:s'),
+        ];
+    }
+
+    private function actorMayAttest(?User $actor, OrderInvoice $invoice, callable $allowed): bool
+    {
+        return $actor instanceof User && ! $actor->deleted_at && $actor->activated && $allowed($actor)
+            && ! ((Setting::getSettings()?->full_multiple_companies_support == '1')
+                && $actor->company_id !== null && ! $actor->isSuperUser()
+                && (int) $actor->company_id !== (int) $invoice->order->company_id);
     }
 
     private function identity(Asset $asset): array
