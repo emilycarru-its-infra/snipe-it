@@ -747,4 +747,52 @@ class StoreOrdersApiTest extends TestCase
         $this->assertNull($order->fresh()->vendor_sent_at);
         Mail::assertNotSent(StoreVendorOrderMail::class);
     }
+
+    public function test_a_lease_approval_sends_with_the_purchase_order_its_schedule_uses()
+    {
+        Mail::fake();
+
+        $purchaseOrder = PurchaseOrder::factory()->create(['po_number' => 'P0099400']);
+        $earlier = $this->orderFor(User::factory()->create());
+        $earlier->update(['status' => 'ordered', 'funding_account' => 'lease_admin', 'lease_schedule' => '100000-009', 'purchase_order_id' => $purchaseOrder->id]);
+
+        $order = $this->orderFor(User::factory()->create());
+
+        Passport::actingAs($this->procurement());
+
+        $this->postJson(route('api.store-orders.decide', $order->id), [
+            'decision' => 'approved',
+            'funding_account' => 'lease_admin',
+            'lease_schedule' => '100000-009',
+        ])
+            ->assertOk()
+            ->assertJsonPath('payload.vendor_send.sent', true);
+
+        $this->assertSame($purchaseOrder->id, $order->fresh()->purchase_order_id);
+        Mail::assertSent(StoreVendorOrderMail::class, fn ($mail) => str_contains($mail->envelope()->subject, 'P0099400')
+            && ! str_contains($mail->envelope()->subject, 'purchase order to follow'));
+    }
+
+    public function test_a_schedule_split_across_purchase_orders_leaves_the_order_unattached()
+    {
+        Mail::fake();
+
+        foreach (['P0099401', 'P0099402'] as $number) {
+            $earlier = $this->orderFor(User::factory()->create());
+            $earlier->update(['status' => 'ordered', 'funding_account' => 'lease_admin', 'lease_schedule' => '100000-009',
+                'purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => $number])->id]);
+        }
+
+        $order = $this->orderFor(User::factory()->create());
+
+        Passport::actingAs($this->procurement());
+
+        $this->postJson(route('api.store-orders.decide', $order->id), [
+            'decision' => 'approved',
+            'funding_account' => 'lease_admin',
+            'lease_schedule' => '100000-009',
+        ])->assertOk();
+
+        $this->assertNull($order->fresh()->purchase_order_id);
+    }
 }

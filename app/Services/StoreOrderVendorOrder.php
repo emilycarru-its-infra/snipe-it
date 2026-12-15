@@ -122,15 +122,7 @@ class StoreOrderVendorOrder
             return null;
         }
 
-        $schedule = $schedules->first();
-
-        $candidates = Order::where('lease_schedule', $schedule)->whereNotNull('purchase_order_id')
-            ->pluck('purchase_order_id')
-            ->merge(StoreOrder::where('lease_schedule', $schedule)->whereNotNull('purchase_order_id')->pluck('purchase_order_id'))
-            ->unique()
-            ->values();
-
-        return $candidates->count() === 1 ? PurchaseOrder::find($candidates->first()) : null;
+        return SchedulePurchaseOrder::for($schedules->first());
     }
 
     /**
