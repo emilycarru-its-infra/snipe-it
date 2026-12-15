@@ -136,4 +136,12 @@ class EulaMailAutoEmbedInjectionTest extends TestCase
         $this->assertStringNotContainsString('<img', $rendered);
         $this->assertStringNotContainsString('/etc/hostname', $rendered);
     }
+
+    public function test_the_signing_page_and_pdf_keep_the_agreement_markdown_without_images(): void
+    {
+        $asset = $this->assetWithEula("**Return** it on time.\n\n![x](/etc/hostname)");
+
+        $this->assertSame("**Return** it on time.\n\n[x](/etc/hostname)", $asset->getEulaText());
+        $this->assertStringContainsString('<strong>Return</strong>', (string) $asset->getEula());
+    }
 }

@@ -24,6 +24,7 @@ use App\Notifications\AcceptanceItemAcceptedToUserNotification;
 use App\Notifications\AcceptanceItemDeclinedNotification;
 use App\Services\Teams\TeamsNotifier;
 use App\Services\UserAgreements\PickupInstructionsSender;
+use App\Services\UserAgreements\UpgradePaymentChoice;
 use Exception;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
@@ -34,6 +35,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class AcceptanceController extends Controller
 {
@@ -99,7 +101,7 @@ class AcceptanceController extends Controller
      *
      * @param  int  $id
      */
-    public function reviewPayment(Request $request, $id, \App\Services\UserAgreements\UpgradePaymentChoice $choices): RedirectResponse
+    public function reviewPayment(Request $request, $id, UpgradePaymentChoice $choices): RedirectResponse
     {
         $request->validate(['payment_method' => 'required|in:pay_in_full,payroll_deduction']);
         $user = auth()->user();
@@ -166,7 +168,7 @@ class AcceptanceController extends Controller
                 }
                 $agreement->assertKnownPrice();
                 $agreement->documentBody();
-            } catch (\Illuminate\Validation\ValidationException $e) {
+            } catch (ValidationException $e) {
                 return redirect()->back()->with('error', $e->getMessage());
             }
         }
@@ -249,7 +251,7 @@ class AcceptanceController extends Controller
             // — used by the User Agreement Program so one asset can be
             // attached to different agreement texts (pickup / upgrade /
             // lease-end buyout) without category-level changes.
-            'eula' => $acceptance->eula_text_override ?: $item->getEula(),
+            'eula' => $acceptance->eula_text_override ?: $item->getEulaText(),
             'note' => $request->input('note'),
             'check_out_date' => Helper::getFormattedDateObject($acceptance->created_at, 'datetime', false),
             'accepted_date' => Helper::getFormattedDateObject(now()->format('Y-m-d H:i:s'), 'datetime', false),
@@ -300,7 +302,7 @@ class AcceptanceController extends Controller
             }
 
             // Log the acceptance
-            $acceptance->accept($sig_filename, $acceptance->eula_text_override ?: $item->getEula(), $pdf_filename, $request->input('note'));
+            $acceptance->accept($sig_filename, $acceptance->eula_text_override ?: $item->getEulaText(), $pdf_filename, $request->input('note'));
             if ($agreement) {
                 $agreement->markSigned($acceptance);
             }

@@ -94,7 +94,7 @@
                     @endif
 
                     @php
-                        $eulaText = $acceptance->eula_text_override ?: $acceptance->checkoutable->getEula();
+                        $eulaText = $acceptance->eula_text_override ?: $acceptance->checkoutable->getEulaText();
                     @endphp
                     {{-- What was shown, so a submit after the text changed is refused. --}}
                     <input type="hidden" name="eula_fingerprint" value="{{ hash('sha256', (string) $eulaText) }}">

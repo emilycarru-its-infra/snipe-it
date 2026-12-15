@@ -206,9 +206,25 @@ class SnipeModel extends Model
 
     public function getEula()
     {
-        // Resolve the raw eula text from the appropriate source, then hand
-        // it to sanitizeEulaForRender before returning. See that method for
-        // the security rationale behind the sanitize step.
+        $raw = $this->resolveEulaText();
+
+        return $raw === false ? false : $this->sanitizeEulaForRender($raw);
+    }
+
+    /**
+     * The agreement as written, for the signing page and the signed PDF. Both render the
+     * markdown themselves, line by line, so they cannot take the HTML getEula() returns.
+     * Image syntax becomes a plain link, since a PDF renderer fetches images.
+     */
+    public function getEulaText(): ?string
+    {
+        $raw = $this->resolveEulaText();
+
+        return $raw ? str_replace('![', '[', $raw) : null;
+    }
+
+    private function resolveEulaText(): string|false|null
+    {
         $raw = null;
 
         // This is - for now - only for assets, where the asset model is the thing tied to the category
@@ -227,7 +243,7 @@ class SnipeModel extends Model
             $raw = Setting::getSettings()->default_eula_text;
         }
 
-        return $this->sanitizeEulaForRender($raw);
+        return $raw;
     }
 
     /**

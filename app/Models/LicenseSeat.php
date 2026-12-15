@@ -92,6 +92,11 @@ class LicenseSeat extends SnipeModel implements ICompanyableChild
         return $this->license->getEula();
     }
 
+    public function getEulaText(): ?string
+    {
+        return $this->license->getEulaText();
+    }
+
     protected function name(): Attribute
     {
         return Attribute::make(
