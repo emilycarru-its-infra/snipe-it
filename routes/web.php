@@ -23,6 +23,7 @@ use App\Http\Controllers\DeploymentItemsController;
 use App\Http\Controllers\DeploymentsController;
 use App\Http\Controllers\DepreciationsController;
 use App\Http\Controllers\DisposalRunsController;
+use App\Http\Controllers\EmailLogController;
 use App\Http\Controllers\EmailsController;
 use App\Http\Controllers\ExhibitCatalogController;
 use App\Http\Controllers\ExhibitEmailTemplatesController;
@@ -73,6 +74,8 @@ use App\Models\PurchaseOrder;
 use App\Models\ReportTemplate;
 use App\Services\Deployments\DecommissionLane;
 use Illuminate\Support\Facades\Route;
+use Laravel\Passport\Http\Controllers\ClientController;
+use Laravel\Passport\Http\Controllers\PersonalAccessTokenController;
 use Tabuna\Breadcrumbs\Trail;
 
 /*
@@ -92,11 +95,11 @@ use Tabuna\Breadcrumbs\Trail;
  * shape and behavior are unchanged for users who ARE authorized.
  */
 Route::middleware(['web', 'auth', 'can:self.api'])->prefix('oauth')->group(function () {
-    Route::get('personal-access-tokens', [\Laravel\Passport\Http\Controllers\PersonalAccessTokenController::class, 'forUser'])
+    Route::get('personal-access-tokens', [PersonalAccessTokenController::class, 'forUser'])
         ->name('passport.personal.tokens.index');
-    Route::post('personal-access-tokens', [\Laravel\Passport\Http\Controllers\PersonalAccessTokenController::class, 'store'])
+    Route::post('personal-access-tokens', [PersonalAccessTokenController::class, 'store'])
         ->name('passport.personal.tokens.store');
-    Route::delete('personal-access-tokens/{token_id}', [\Laravel\Passport\Http\Controllers\PersonalAccessTokenController::class, 'destroy'])
+    Route::delete('personal-access-tokens/{token_id}', [PersonalAccessTokenController::class, 'destroy'])
         ->name('passport.personal.tokens.destroy');
 });
 
@@ -119,13 +122,13 @@ Route::middleware(['web', 'auth', 'can:self.api'])->prefix('oauth')->group(funct
  * package originals.
  */
 Route::middleware(['web', 'auth', 'authorize:superuser'])->prefix('oauth')->group(function () {
-    Route::get('clients', [\Laravel\Passport\Http\Controllers\ClientController::class, 'forUser'])
+    Route::get('clients', [ClientController::class, 'forUser'])
         ->name('passport.clients.index');
-    Route::post('clients', [\Laravel\Passport\Http\Controllers\ClientController::class, 'store'])
+    Route::post('clients', [ClientController::class, 'store'])
         ->name('passport.clients.store');
-    Route::put('clients/{client_id}', [\Laravel\Passport\Http\Controllers\ClientController::class, 'update'])
+    Route::put('clients/{client_id}', [ClientController::class, 'update'])
         ->name('passport.clients.update');
-    Route::delete('clients/{client_id}', [\Laravel\Passport\Http\Controllers\ClientController::class, 'destroy'])
+    Route::delete('clients/{client_id}', [ClientController::class, 'destroy'])
         ->name('passport.clients.destroy');
 });
 
@@ -1169,7 +1172,8 @@ Route::group(['prefix' => 'account', 'middleware' => ['auth']], function () {
         ->name('account.request-asset.cancel');
 
     Route::post('request/{itemType}/{itemId}/{cancel_by_admin?}/{requestingUser?}', [ViewAssetsController::class, 'getRequestItem'])
-        ->name('account/request-item');
+        ->name('account/request-item')
+        ->where('itemType', 'asset|asset_model|accessory');
 
     Route::get(
         'display-sig/{filename}',
@@ -1435,7 +1439,7 @@ Route::group(['prefix' => 'reports', 'middleware' => ['auth']], function () {
     Route::post('activity', [ReportsController::class, 'postActivityReport'])
         ->name('reports.activity.post');
 
-    Route::get('emails', [\App\Http\Controllers\EmailLogController::class, 'index'])
+    Route::get('emails', [EmailLogController::class, 'index'])
         ->name('reports.emails')
         ->breadcrumbs(fn (Trail $trail) => $trail->parent('home')
             ->push(trans('general.reports'), route('reports.index'))
@@ -1692,7 +1696,7 @@ Route::group(['middleware' => ['auth']], function () {
             ->breadcrumbs($crumb('reports.procurement.invoice-approval', 'report_invoice_approval'));
         Route::get('invoice-approval/{invoice}/acceptance', [ProcurementReportsController::class, 'invoiceAcceptance'])
             ->name('reports.procurement.invoice-acceptance')
-            ->breadcrumbs(fn (Trail $trail, \App\Models\OrderInvoice $invoice) => $trail->parent('reports.procurement.invoice-approval')
+            ->breadcrumbs(fn (Trail $trail, OrderInvoice $invoice) => $trail->parent('reports.procurement.invoice-approval')
                 ->push(trans('admin/purchase-orders/general.okp_acceptance_title'), route('reports.procurement.invoice-acceptance', $invoice)));
         Route::post('invoice-approval/{invoice}/acceptance', [ProcurementReportsController::class, 'recordInvoiceAcceptance'])
             ->name('reports.procurement.invoice-acceptance.store');

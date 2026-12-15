@@ -114,6 +114,12 @@ class ViewAssetsController extends Controller
 
             return redirect()->back()->with('success')->with('success', trans('admin/hardware/message.requests.canceled'));
         } else {
+            // A request must be for something that is offered for request.
+            if (($fullItemType === Asset::class && is_null(Asset::RequestableAssets()->find($item->id)))
+                || ($fullItemType === AssetModel::class && is_null(AssetModel::RequestableModels()->find($item->id)))) {
+                return redirect()->back()->with('error', trans('admin/hardware/message.requests.error'));
+            }
+
             $item->request();
             $logaction->logaction('requested');
             $this->announceRequest(new RequestAssetNotification($data), 'request.asset', $settings);

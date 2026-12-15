@@ -15,6 +15,7 @@ use App\Http\Middleware\LogAuthedUserHeader;
 use App\Http\Middleware\NoSessionStore;
 use App\Http\Middleware\PreventBackHistory;
 use App\Http\Middleware\RedirectIfAuthenticated;
+use App\Http\Middleware\RedirectToStableRouteKey;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SetAPIResponseHeaders;
 use App\Http\Middleware\TrimStrings;
@@ -83,7 +84,7 @@ class Kernel extends HttpKernel
             CheckColorSettings::class,
             AuthenticateSession::class,
             SubstituteBindings::class,
-            \App\Http\Middleware\RedirectToStableRouteKey::class,
+            RedirectToStableRouteKey::class,
         ],
 
         'api' => [
@@ -92,6 +93,7 @@ class Kernel extends HttpKernel
             // clears it) -- otherwise an OIDC bearer would be wiped before the
             // oidc guard sees it. A Passport token falls through cleanly.
             'auth:oidc,api',
+            CheckUserIsActivated::class,
             CheckLocale::class,
             LogAuthedUserHeader::class,
             SubstituteBindings::class,
