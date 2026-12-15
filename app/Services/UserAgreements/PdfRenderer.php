@@ -95,7 +95,7 @@ class PdfRenderer
         $pdf = $this->newPdf($title);
         $this->drawHeader($pdf, $title);
         foreach (preg_split('/\\r\\n|\\n|\\r/', $agreement->documentBody()) as $line) {
-            $pdf->writeHTML(Helper::parseEscapedMarkedown($line), true, false, true, false, '');
+            $pdf->writeHTML(Helper::renderAgreementText($line), true, false, true, false, '');
         }
         $this->drawSignatureBlock($pdf);
 
@@ -138,7 +138,7 @@ class PdfRenderer
         }
         $pdf->writeHTML($html.'</table><br><hr><br>');
         foreach (preg_split('/\\r\\n|\\n|\\r/', (string) ($data['eula'] ?? '')) as $line) {
-            $pdf->writeHTML(Helper::parseEscapedMarkedown($line), true, false, true, false, '');
+            $pdf->writeHTML(Helper::renderAgreementText($line), true, false, true, false, '');
         }
         $pdf->Ln(6);
         $pdf->writeHTML('<hr>');

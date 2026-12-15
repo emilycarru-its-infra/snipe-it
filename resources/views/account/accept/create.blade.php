@@ -101,7 +101,7 @@
                     @if ($eulaText)
                             <div class="col-md-12" style="padding-top: 5px; padding-bottom: 15px;">
                                 <div style="background-color: rgba(211,211,211,0.25); padding: 10px; border: var(--box-header-bottom-border-color) 1px solid;">
-                                    {!!  str_replace('<p>', '<p dir="auto">', Helper::parseEscapedMarkedown($eulaText)) !!}
+                                    {!!  str_replace('<p>', '<p dir="auto">', Helper::renderAgreementText($eulaText)) !!}
                                 </div>
                             </div>
                         @endif

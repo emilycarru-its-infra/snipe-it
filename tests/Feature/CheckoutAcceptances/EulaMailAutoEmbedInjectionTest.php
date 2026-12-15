@@ -2,12 +2,14 @@
 
 namespace Tests\Feature\CheckoutAcceptances;
 
+use App\Helpers\Helper;
 use App\Mail\CheckoutAssetMail;
 use App\Models\Asset;
 use App\Models\AssetModel;
 use App\Models\Category;
 use App\Models\User;
 use Illuminate\Support\Facades\Mail;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -137,11 +139,30 @@ class EulaMailAutoEmbedInjectionTest extends TestCase
         $this->assertStringNotContainsString('/etc/hostname', $rendered);
     }
 
-    public function test_the_signing_page_and_pdf_keep_the_agreement_markdown_without_images(): void
+    public function test_the_signing_page_and_pdf_read_the_agreement_as_written(): void
     {
-        $asset = $this->assetWithEula("**Return** it on time.\n\n![x](/etc/hostname)");
+        $asset = $this->assetWithEula('**Return** it on time.');
 
-        $this->assertSame("**Return** it on time.\n\n[x](/etc/hostname)", $asset->getEulaText());
+        $this->assertSame('**Return** it on time.', $asset->getEulaText());
         $this->assertStringContainsString('<strong>Return</strong>', (string) $asset->getEula());
+    }
+
+    #[DataProvider('imageSyntaxes')]
+    public function test_agreement_text_renders_without_images(string $text): void
+    {
+        $this->assertStringNotContainsStringIgnoringCase('<img', Helper::renderAgreementText($text));
+        $this->assertStringNotContainsStringIgnoringCase('<img', (string) $this->assetWithEula($text)->getEula());
+    }
+
+    public static function imageSyntaxes(): array
+    {
+        return [
+            'inline' => ['![x](/etc/hostname)'],
+            'doubled mark' => ['!![x](/etc/hostname)'],
+            'nested' => ['![![x](/etc/hostname)](/etc/hosts)'],
+            'linked' => ['[![x](/etc/hostname)](https://example.com)'],
+            'reference' => ["![x][a]\n\n[a]: /etc/hostname"],
+            'raw tag' => ['<img src="/etc/hostname">'],
+        ];
     }
 }

@@ -102,6 +102,16 @@ class Helper
         }
     }
 
+    /**
+     * Agreement text for a page or a PDF, as HTML without images. Images are removed from
+     * the rendered output, not from the markdown, because a PDF renderer fetches whatever
+     * an image points at and markdown has several ways to write one.
+     */
+    public static function renderAgreementText($str = null): string
+    {
+        return (string) preg_replace('/<img\b[^>]*>/i', '', (string) self::parseEscapedMarkedown($str));
+    }
+
     public static function parseEscapedMarkedownInline($str = null)
     {
         $Parsedown = new \Parsedown;

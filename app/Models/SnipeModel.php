@@ -213,14 +213,12 @@ class SnipeModel extends Model
 
     /**
      * The agreement as written, for the signing page and the signed PDF. Both render the
-     * markdown themselves, line by line, so they cannot take the HTML getEula() returns.
-     * Image syntax becomes a plain link, since a PDF renderer fetches images.
+     * markdown themselves, so they cannot take the HTML getEula() returns. It is not safe
+     * to output as it is: render it with Helper::renderAgreementText().
      */
     public function getEulaText(): ?string
     {
-        $raw = $this->resolveEulaText();
-
-        return $raw ? str_replace('![', '[', $raw) : null;
+        return $this->resolveEulaText() ?: null;
     }
 
     private function resolveEulaText(): string|false|null
@@ -277,13 +275,7 @@ class SnipeModel extends Model
             return null;
         }
 
-        $rendered = Helper::parseEscapedMarkedown($raw);
-
-        if ($rendered === null || $rendered === '') {
-            return null;
-        }
-
-        return preg_replace('/<img\b[^>]*>/i', '', $rendered);
+        return Helper::renderAgreementText($raw) ?: null;
     }
 
     public function getImageUrl($path = null)
