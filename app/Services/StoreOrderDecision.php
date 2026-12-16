@@ -56,6 +56,7 @@ class StoreOrderDecision
                 ? (($data['lease_schedule'] ?? null) ?: CsiSchedule::scheduleForAccount($data['funding_account']))
                 : null,
             'gl_code' => $this->glCode($data, $order),
+            'purchase_order_id' => filled($data['purchase_order_id'] ?? null) ? (int) $data['purchase_order_id'] : $order->purchase_order_id,
             'decided_by' => auth()->id(),
             'decided_at' => now(),
         ]);

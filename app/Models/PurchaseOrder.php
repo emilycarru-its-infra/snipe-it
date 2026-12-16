@@ -315,6 +315,17 @@ class PurchaseOrder extends SnipeModel
      *
      * @return HasMany<StoreOrder, $this>
      */
+    /**
+     * Open purchase orders, newest first, for the store queue's picker.
+     * Remembered for the request: the picker renders once per order.
+     *
+     * @return \Illuminate\Support\Collection<int, self>
+     */
+    public static function openForStore()
+    {
+        return once(fn () => self::where('status', 'open')->orderByDesc('po_number')->get(['id', 'po_number']));
+    }
+
     public function storeOrders()
     {
         return $this->hasMany(StoreOrder::class, 'purchase_order_id');
