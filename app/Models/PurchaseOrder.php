@@ -305,17 +305,6 @@ class PurchaseOrder extends SnipeModel
     }
 
     /**
-     * Committed spend: the cost of every line item charged to this PO,
-     * invoiced or not, plus any adjustment booked straight against it.
-     * This is the figure compared against the budget.
-     */
-    /**
-     * Store orders drawing on this purchase order — approved requests whose
-     * money is this PO's budget.
-     *
-     * @return HasMany<StoreOrder, $this>
-     */
-    /**
      * Open purchase orders, newest first, for the store queue's picker.
      * Remembered for the request: the picker renders once per order.
      *
@@ -326,6 +315,17 @@ class PurchaseOrder extends SnipeModel
         return once(fn () => self::where('status', 'open')->orderByDesc('po_number')->get(['id', 'po_number']));
     }
 
+    /**
+     * Committed spend: the cost of every line item charged to this PO,
+     * invoiced or not, plus any adjustment booked straight against it.
+     * This is the figure compared against the budget.
+     */
+    /**
+     * Store orders drawing on this purchase order — approved requests whose
+     * money is this PO's budget.
+     *
+     * @return HasMany<StoreOrder, $this>
+     */
     public function storeOrders()
     {
         return $this->hasMany(StoreOrder::class, 'purchase_order_id');
