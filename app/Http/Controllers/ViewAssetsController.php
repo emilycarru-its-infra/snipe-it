@@ -101,8 +101,12 @@ class ViewAssetsController extends Controller
 
         $settings = Setting::getSettings();
 
+        if ($cancel_by_admin) {
+            $this->authorize('index', Asset::class);
+        }
+
         if (($item_request = $item->isRequestedBy($user)) || $cancel_by_admin) {
-            $item->cancelRequest($requestingUser);
+            $item->cancelRequest($cancel_by_admin ? $requestingUser : null);
             $data['item_quantity'] = ($item_request) ? $item_request->qty : 1;
             $logaction->logaction(ActionType::RequestCanceled);
 
@@ -110,6 +114,12 @@ class ViewAssetsController extends Controller
 
             return redirect()->back()->with('success')->with('success', trans('admin/hardware/message.requests.canceled'));
         } else {
+            // A request must be for something that is offered for request.
+            if (($fullItemType === Asset::class && is_null(Asset::RequestableAssets()->find($item->id)))
+                || ($fullItemType === AssetModel::class && is_null(AssetModel::RequestableModels()->find($item->id)))) {
+                return redirect()->back()->with('error', trans('admin/hardware/message.requests.error'));
+            }
+
             $item->request();
             $logaction->logaction('requested');
             $this->announceRequest(new RequestAssetNotification($data), 'request.asset', $settings);

@@ -23,6 +23,7 @@ use App\Http\Controllers\DeploymentItemsController;
 use App\Http\Controllers\DeploymentsController;
 use App\Http\Controllers\DepreciationsController;
 use App\Http\Controllers\DisposalRunsController;
+use App\Http\Controllers\EmailLogController;
 use App\Http\Controllers\EmailsController;
 use App\Http\Controllers\ExhibitCatalogController;
 use App\Http\Controllers\ExhibitEmailTemplatesController;
@@ -73,7 +74,63 @@ use App\Models\PurchaseOrder;
 use App\Models\ReportTemplate;
 use App\Services\Deployments\DecommissionLane;
 use Illuminate\Support\Facades\Route;
+use Laravel\Passport\Http\Controllers\ClientController;
+use Laravel\Passport\Http\Controllers\PersonalAccessTokenController;
 use Tabuna\Breadcrumbs\Trail;
+
+/*
+ * Gate Passport's default personal-access-token routes
+ * behind the same self.api permission that protects Snipe-IT's own
+ * /account/api and /api/v1/account/personal-access-tokens surfaces.
+ *
+ * These three routes are auto-registered by PassportServiceProvider
+ * with only `web, auth:web` middleware, which meant any user with a
+ * valid session cookie could POST here and mint a long-lived bearer
+ * token even if an admin had revoked their self.api permission.
+ *
+ * Snipe-IT's routes/web.php loads before Passport's package service
+ * provider boots, so these registrations win route resolution over
+ * the Passport originals (FIFO). Requests are forwarded to the same
+ * PersonalAccessTokenController Passport would have used, so token
+ * shape and behavior are unchanged for users who ARE authorized.
+ */
+Route::middleware(['web', 'auth', 'can:self.api'])->prefix('oauth')->group(function () {
+    Route::get('personal-access-tokens', [PersonalAccessTokenController::class, 'forUser'])
+        ->name('passport.personal.tokens.index');
+    Route::post('personal-access-tokens', [PersonalAccessTokenController::class, 'store'])
+        ->name('passport.personal.tokens.store');
+    Route::delete('personal-access-tokens/{token_id}', [PersonalAccessTokenController::class, 'destroy'])
+        ->name('passport.personal.tokens.destroy');
+});
+
+/*
+ * Gate Passport's default OAuth-client management routes behind the
+ * superuser check that already protects Snipe-IT's own
+ * /admin/oauth surfaces (see the /admin group below,
+ * middleware ['auth', 'authorize:superuser']).
+ *
+ * These four routes were auto-registered by PassportServiceProvider
+ * with only `web, auth:web` middleware, so any user with a valid
+ * session cookie could POST /oauth/clients with an attacker-controlled
+ * redirect URI. If a phished admin then approved the resulting
+ * consent screen, the attacker exchanged the auth code for a
+ * long-lived bearer token carrying the admin's full API permissions.
+ *
+ * Same FIFO route-precedence trick as the personal-access-tokens
+ * override above: routes/web.php loads before the Passport package
+ * service provider boots, so these gated registrations win over the
+ * package originals.
+ */
+Route::middleware(['web', 'auth', 'authorize:superuser'])->prefix('oauth')->group(function () {
+    Route::get('clients', [ClientController::class, 'forUser'])
+        ->name('passport.clients.index');
+    Route::post('clients', [ClientController::class, 'store'])
+        ->name('passport.clients.store');
+    Route::put('clients/{client_id}', [ClientController::class, 'update'])
+        ->name('passport.clients.update');
+    Route::delete('clients/{client_id}', [ClientController::class, 'destroy'])
+        ->name('passport.clients.destroy');
+});
 
 Route::group(['middleware' => 'auth'], function () {
     /*
@@ -1115,7 +1172,8 @@ Route::group(['prefix' => 'account', 'middleware' => ['auth']], function () {
         ->name('account.request-asset.cancel');
 
     Route::post('request/{itemType}/{itemId}/{cancel_by_admin?}/{requestingUser?}', [ViewAssetsController::class, 'getRequestItem'])
-        ->name('account/request-item');
+        ->name('account/request-item')
+        ->where('itemType', 'asset|asset_model|accessory');
 
     Route::get(
         'display-sig/{filename}',
@@ -1381,7 +1439,7 @@ Route::group(['prefix' => 'reports', 'middleware' => ['auth']], function () {
     Route::post('activity', [ReportsController::class, 'postActivityReport'])
         ->name('reports.activity.post');
 
-    Route::get('emails', [\App\Http\Controllers\EmailLogController::class, 'index'])
+    Route::get('emails', [EmailLogController::class, 'index'])
         ->name('reports.emails')
         ->breadcrumbs(fn (Trail $trail) => $trail->parent('home')
             ->push(trans('general.reports'), route('reports.index'))
@@ -1638,7 +1696,7 @@ Route::group(['middleware' => ['auth']], function () {
             ->breadcrumbs($crumb('reports.procurement.invoice-approval', 'report_invoice_approval'));
         Route::get('invoice-approval/{invoice}/acceptance', [ProcurementReportsController::class, 'invoiceAcceptance'])
             ->name('reports.procurement.invoice-acceptance')
-            ->breadcrumbs(fn (Trail $trail, \App\Models\OrderInvoice $invoice) => $trail->parent('reports.procurement.invoice-approval')
+            ->breadcrumbs(fn (Trail $trail, OrderInvoice $invoice) => $trail->parent('reports.procurement.invoice-approval')
                 ->push(trans('admin/purchase-orders/general.okp_acceptance_title'), route('reports.procurement.invoice-acceptance', $invoice)));
         Route::post('invoice-approval/{invoice}/acceptance', [ProcurementReportsController::class, 'recordInvoiceAcceptance'])
             ->name('reports.procurement.invoice-acceptance.store');
