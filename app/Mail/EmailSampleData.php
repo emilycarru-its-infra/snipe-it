@@ -5,16 +5,16 @@ namespace App\Mail;
 use App\Models\Accessory;
 use App\Models\Asset;
 use App\Models\AssetBuyout;
-use App\Models\LeasePickup;
 use App\Models\AssetModel;
 use App\Models\CatalogItem;
 use App\Models\Category;
 use App\Models\CheckoutAcceptance;
 use App\Models\Component;
 use App\Models\Consumable;
+use App\Models\Contract;
 use App\Models\DeploymentWave;
 use App\Models\DisposalRun;
-use App\Models\Contract;
+use App\Models\LeasePickup;
 use App\Models\License;
 use App\Models\LicenseSeat;
 use App\Models\Location;
@@ -559,6 +559,16 @@ class EmailSampleData
         ]);
         $invoice->setRelation('order', $order);
         $invoice->setRelation('items', collect([$device('SERIAL-SAMPLE-1'), $device('SERIAL-SAMPLE-2')]));
+
+        return $invoice;
+    }
+
+    /** The same invoice on a purchase account, as accounts payable is told. */
+    public function okayToPayPurchaseInvoice(): OrderInvoice
+    {
+        $invoice = $this->okayToPayInvoice();
+        $invoice->order->forceFill(['funding_account' => 'purchase_admin', 'lease_schedule' => null]);
+        $invoice->setRelation('purchaseOrder', $invoice->order->purchaseOrder);
 
         return $invoice;
     }

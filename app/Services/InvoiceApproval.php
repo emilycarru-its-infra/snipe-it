@@ -11,6 +11,7 @@ use App\Models\OrderInvoice;
 use App\Models\User;
 use App\Services\Leasing\OkayToPay;
 use App\Services\Leasing\OkayToPayAcceptance;
+use App\Services\Leasing\OkayToPayFlow;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -36,22 +37,53 @@ class InvoiceApproval
         return DB::transaction(function () use ($invoice, $actor, $changes, $approvedAt) {
             Order::whereKey($invoice->order_id)->lockForUpdate()->first();
             $invoice = OrderInvoice::whereKey($invoice->id)->lockForUpdate()->firstOrFail();
+            // First, so every check below sees what is saved now.
+            $evidence = app(OkayToPayAcceptance::class);
+            $evidence->lockFacts($invoice);
             abort_unless(Company::isCurrentUserHasAccess($invoice->order), 404);
 
             $status = $changes['approval_status'];
             $okp = app(OkayToPay::class);
-            $evidence = app(OkayToPayAcceptance::class);
-            $evidence->lockFacts($invoice);
+            $isNew = $status === 'approved' && ! $invoice->isApproved();
 
-            if ($status === 'approved' && $invoice->okp_status !== OkayToPay::SENT
-                && ($invoice->okp_status !== null || $okp->applies($invoice))) {
+            // Before anything that depends on this row's own OK to pay. With
+            // no account, nothing says who pays; with a conflict, a second
+            // payer could pay it, whatever the settings. Both are shown, since
+            // setting the account may not be enough. An approval already given
+            // can still be saved again.
+            $refused = $isNew ? array_filter([
+                $okp->needsAccount($invoice) ? trans('admin/purchase-orders/general.okp_reason_account_missing') : null,
+                OkayToPayFlow::approvalConflict($invoice),
+            ]) : [];
+            if ($refused) {
+                throw ValidationException::withMessages(['approval_status' => implode(' ', $refused)]);
+            }
+
+            if ($isNew && $okp->purchaseIsUnclear($invoice)) {
+                throw ValidationException::withMessages([
+                    'approval_status' => trans('admin/purchase-orders/general.okp_reason_purchase_account_unclear'),
+                ]);
+            }
+
+            // Every new approval of a purchase is checked, whatever its history.
+            // Saving one already given authorizes nothing new.
+            $purchase = OkayToPayFlow::for($invoice)->forPurchases();
+            $checked = $purchase ? $isNew : $status === 'approved' && $invoice->okp_status !== OkayToPay::SENT;
+
+            if ($checked && ($invoice->okp_status !== null || $okp->applies($invoice))) {
                 $reasons = $okp->mismatches($invoice);
                 if (OkayToPayDelivery::where('invoice_id', $invoice->id)->exists()) {
                     $reasons[] = trans('admin/purchase-orders/general.okp_reason_delivery_reserved');
                 }
-                if ($reasons) {
-                    throw ValidationException::withMessages(['approval_status' => implode(' ', $reasons)]);
+                // Approving a purchase is what releases its OK to pay, so it
+                // happens now. A date is for recording something already done.
+                if ($purchase && $approvedAt !== null) {
+                    $reasons[] = trans('admin/purchase-orders/general.okp_reason_purchase_dated');
                 }
+                if ($reasons) {
+                    throw ValidationException::withMessages(['approval_status' => implode(' ', array_unique($reasons))]);
+                }
+                OkayToPayFlow::for($invoice)->remember($invoice);
             }
 
             $before = $this->signature($invoice);
@@ -79,12 +111,13 @@ class InvoiceApproval
                 $invoice->approved_by = null;
             }
 
-            // Once the lessor has been told to pay, the signature behind it
+            // Once whoever pays has been told to, the signature behind it
             // is evidence: no status change may rewrite or clear it.
             if (($invoice->okp_status === OkayToPay::SENT || $invoice->okp_sent_at !== null)
                 && $invoice->isDirty(['approved_at', 'approved_by'])) {
                 throw ValidationException::withMessages([
-                    'approval_status' => trans('admin/purchase-orders/general.invoice_approval_okp_sent'),
+                    'approval_status' => trans('admin/purchase-orders/general.'.(OkayToPayFlow::for($invoice)->forPurchases()
+                        ? 'invoice_approval_okp_sent_purchase' : 'invoice_approval_okp_sent')),
                 ]);
             }
 

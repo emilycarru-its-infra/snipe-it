@@ -121,7 +121,9 @@ then
   cp -ax /var/www/html/vendor/laravel/framework/src/Illuminate/Session/Console/stubs/database.stub /var/www/html/database/migrations/2021_05_06_0000_create_sessions_table.php
 fi
 
-php artisan migrate --force
+# One container at a time: see App\Console\Commands\MigrateOneAtATime.
+# Non-fatal, like the check below, so that one failure cannot take the site down.
+php artisan snipeit:migrate || echo "[migrate] ERROR: the migrations did not finish (see above). Invoice approvals and OK to pay may fail until they do -- run 'php artisan snipeit:migrate', then check okay_to_pay_locks has its 'claims' row"
 
 # Surface "recorded-but-missing" schema drift: a migration listed as run whose
 # column never actually landed in the DB. `migrate --force` cannot heal that,
