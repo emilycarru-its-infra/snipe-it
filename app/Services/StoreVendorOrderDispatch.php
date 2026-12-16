@@ -48,16 +48,15 @@ class StoreVendorOrderDispatch
             return $this->failure(trans('admin/store/general.funding_required'));
         }
 
-        // CDW quotes the purchase order back on every invoice, so a request
-        // that leaves without one costs a round trip. A lease order not yet
-        // attached takes the purchase order its schedule already uses. A
-        // test shows it without saving it.
+        // A lease order not yet attached takes the purchase order its
+        // schedule already uses (readyForVendor() holds anything with none).
+        // A test shows it without saving it.
         foreach ($orders as $order) {
             if ($order->purchase_order_id !== null) {
                 continue;
             }
 
-            $purchaseOrder = SchedulePurchaseOrder::for($order->lease_schedule);
+            $purchaseOrder = $order->purchaseOrderForSend();
 
             if ($purchaseOrder) {
                 $order->purchase_order_id = $purchaseOrder->id;

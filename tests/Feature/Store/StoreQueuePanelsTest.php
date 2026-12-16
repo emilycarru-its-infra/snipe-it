@@ -59,7 +59,7 @@ class StoreQueuePanelsTest extends TestCase
         // Approved with no account: send is disabled and says why.
         StoreOrder::first()->update(['status' => 'approved']);
         $this->actingAs($staff)->get(route('procurement.approvals', ['status' => 'approved']))->assertOk()
-            ->assertSee('Set an account on every selected order first', false)
+            ->assertSee('Set an account and a purchase order on every selected order first', false)
             ->assertSee('disabled', false);
 
         // Sent: the quote panel and the not-received badge appear.

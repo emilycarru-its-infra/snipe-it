@@ -148,6 +148,7 @@ class StoreOrdersController extends Controller
             'decision_notes' => 'nullable|string|max:65535',
             'funding_account' => 'nullable|string|in:'.implode(',', StoreOrder::fundingAccounts()),
             'lease_schedule' => 'nullable|string|max:32',
+            'purchase_order_id' => 'nullable|integer|exists:purchase_orders,id',
             'gl_code' => 'nullable|string|max:64',
             'cc_requester' => 'nullable|boolean',
         ]);
@@ -185,6 +186,7 @@ class StoreOrdersController extends Controller
         $validated = $request->validate([
             'funding_account' => 'nullable|string|in:'.implode(',', StoreOrder::fundingAccounts()),
             'lease_schedule' => 'nullable|string|max:32',
+            'purchase_order_id' => 'nullable|integer|exists:purchase_orders,id',
             'gl_code' => 'nullable|string|max:64',
             'cc_requester' => 'nullable|boolean',
         ]);
@@ -213,7 +215,8 @@ class StoreOrdersController extends Controller
         $order->update([
             'funding_account' => $account,
             'lease_schedule' => SupplierAccounts::needsSchedule($account) ? $schedule : null,
-        ] + (filled($validated['gl_code'] ?? null) ? ['gl_code' => trim($validated['gl_code'])] : []));
+        ] + (filled($validated['gl_code'] ?? null) ? ['gl_code' => trim($validated['gl_code'])] : [])
+          + (filled($validated['purchase_order_id'] ?? null) ? ['purchase_order_id' => (int) $validated['purchase_order_id']] : []));
 
         // An approved order was only waiting on this; it goes now.
         $vendor = app(StoreOrderDecision::class)->sendIfReady($order, $request->user(), $request->boolean('cc_requester'));
@@ -263,6 +266,14 @@ class StoreOrdersController extends Controller
         StoreOrder::whereIn('id', $orders->pluck('id'))
             ->update(['purchase_order_id' => $purchaseOrder->id]);
 
+        // An approved order held for its purchase order goes now.
+        $sends = $orders->where('status', 'approved')
+            ->mapWithKeys(fn (StoreOrder $order) => [
+                $order->reference() => app(StoreOrderDecision::class)->sendIfReady($order, $request->user()),
+            ])
+            ->filter()
+            ->all();
+
         $purchaseOrder->load('storeOrders.items');
 
         return response()->json(Helper::formatStandardApiResponse('success', [
@@ -271,6 +282,7 @@ class StoreOrdersController extends Controller
             'attached' => $orders->count(),
             'requested_total' => $purchaseOrder->requestedTotal(),
             'orders' => $orders->map(fn (StoreOrder $order) => $order->reference())->all(),
+            'vendor_sends' => $sends,
         ], trans('admin/store/general.queue_attached', [
             'count' => $orders->count(),
             'po' => $purchaseOrder->po_number,

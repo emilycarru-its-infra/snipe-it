@@ -343,7 +343,7 @@ class StoreFunnelTest extends TestCase
             'items' => [['catalog_item_id' => $item->id, 'quantity' => 1]],
         ]);
         $order = StoreOrder::first();
-        $order->update(['status' => 'approved', 'funding_account' => 'purchase_admin']);
+        $order->update(['status' => 'approved', 'funding_account' => 'purchase_admin', 'purchase_order_id' => \App\Models\PurchaseOrder::factory()->create()->id]);
 
         $this->actingAs($this->procurement())
             ->post(route('procurement.queue.send-vendor'), ['orders' => [$order->id]])
@@ -375,7 +375,7 @@ class StoreFunnelTest extends TestCase
                 'items' => [['catalog_item_id' => $item->id, 'quantity' => $qty]],
             ]);
         }
-        StoreOrder::query()->update(['status' => 'approved', 'funding_account' => 'purchase_admin']);
+        StoreOrder::query()->update(['status' => 'approved', 'funding_account' => 'purchase_admin', 'purchase_order_id' => \App\Models\PurchaseOrder::factory()->create()->id]);
         $ids = StoreOrder::pluck('id')->all();
 
         $this->actingAs($this->procurement())
@@ -958,8 +958,15 @@ class StoreFunnelTest extends TestCase
             ->assertRedirect();
         Mail::assertNotSent(StoreVendorOrderMail::class);
 
-        // An open schedule for this account, and it goes.
+        // An open schedule, but no purchase order yet: still held.
         $order->update(['lease_schedule' => '100000-009']);
+        $this->actingAs($this->procurement())
+            ->post(route('procurement.queue.send-vendor'), ['orders' => [$order->id]])
+            ->assertRedirect();
+        Mail::assertNotSent(StoreVendorOrderMail::class);
+
+        // With a purchase order as well, it goes.
+        $order->update(['purchase_order_id' => \App\Models\PurchaseOrder::factory()->create()->id]);
         $this->actingAs($this->procurement())
             ->post(route('procurement.queue.send-vendor'), ['orders' => [$order->id]])
             ->assertRedirect();
@@ -1016,7 +1023,7 @@ class StoreFunnelTest extends TestCase
             ->assertRedirect();
         $this->assertNull($order->fresh()->quote_number);
 
-        $order->update(['status' => 'approved', 'funding_account' => 'purchase_admin']);
+        $order->update(['status' => 'approved', 'funding_account' => 'purchase_admin', 'purchase_order_id' => \App\Models\PurchaseOrder::factory()->create()->id]);
         $this->actingAs($this->procurement())
             ->post(route('procurement.queue.send-vendor'), ['orders' => [$order->id]]);
 

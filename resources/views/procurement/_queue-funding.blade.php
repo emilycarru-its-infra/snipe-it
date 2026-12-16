@@ -42,6 +42,22 @@
     @endif
 </div>
 
+{{-- The purchase order CDW quotes back on the invoice. An order is held
+     until it has one; a lease may take the one its schedule already uses. --}}
+@php($openPurchaseOrders = \App\Models\PurchaseOrder::openForStore())
+@php($schedulePurchaseOrder = $order->purchase_order_id === null ? $order->purchaseOrderForSend() : null)
+<div class="form-group" style="margin-bottom:8px;">
+    <label for="{{ $formId }}-po" class="text-muted" style="font-weight:400; font-size:12px;">
+        {{ trans('admin/store/general.funding_purchase_order_label') }}
+    </label>
+    <select name="purchase_order_id" id="{{ $formId }}-po" form="{{ $formId }}" class="form-control input-sm">
+        <option value="">{{ $schedulePurchaseOrder ? $schedulePurchaseOrder->po_number.' · '.trans('admin/store/general.funding_schedule_label') : trans('admin/store/general.funding_purchase_order_unset') }}</option>
+        @foreach ($openPurchaseOrders as $purchaseOrder)
+            <option value="{{ $purchaseOrder->id }}" @selected($order->purchase_order_id === $purchaseOrder->id)>{{ $purchaseOrder->po_number }}</option>
+        @endforeach
+    </select>
+</div>
+
 {{-- The GL the order is charged to. The requester may have given one; a
      value here replaces it, and a blank keeps it. --}}
 <div class="form-group" style="margin-bottom:8px;">

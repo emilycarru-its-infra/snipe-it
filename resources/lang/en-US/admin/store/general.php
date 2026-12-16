@@ -250,6 +250,8 @@ return [
     'funding_purchase' => 'Purchase',
     'funding_curriculum' => 'Curriculum',
     'funding_grant' => 'Grant',
+    'funding_purchase_order_label' => 'Purchase order',
+    'funding_purchase_order_unset' => 'None yet — held until one is set',
     'funding_schedule_label' => 'Lease schedule',
     'funding_schedule_type_return' => 'Lease to return',
     'funding_schedule_type_own' => 'Lease to own',
@@ -260,7 +262,7 @@ return [
     'funding_saved_approved' => 'Account saved.',
     'funding_saved_approved_sent' => 'Account saved and the order emailed to :emails.',
     'funding_gl_label' => 'GL',
-    'funding_required' => 'Set an account on every selected order first — CDW needs it to know which blanket PO to place against.',
+    'funding_required' => 'Set an account and a purchase order on every selected order first — CDW places each order against the account and quotes the purchase order back on its invoice.',
     'funding_lease_needs_schedule' => 'A lease order needs its CSI schedule as well.',
 
     // The quote CDW sends back before anything is actually placed.
@@ -337,7 +339,7 @@ return [
     'actions_col_waiting' => 'Waiting',
     'actions_review' => 'Review (approve or decline)',
     'actions_send' => 'Approved — send to vendor',
-    'actions_needs_account' => 'Approved — set the account',
+    'actions_needs_account' => 'Approved — set the account and purchase order',
     'actions_quote' => 'Quote — confirm to order',
     'actions_quote_expired' => 'Quote expired — re-quote',
     'actions_vendor_changes' => 'Vendor changes — review',

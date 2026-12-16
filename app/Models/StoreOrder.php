@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Services\Settings\Preferences;
+use App\Services\SchedulePurchaseOrder;
 use App\Services\SupplierAccounts;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -341,11 +342,33 @@ class StoreOrder extends Model
             return false;
         }
 
+        // CDW quotes the purchase order back on every invoice, so a request
+        // without one is held until a purchase order is attached. A lease
+        // order may take the one its schedule already uses.
+        if ($this->purchaseOrderForSend() === null) {
+            return false;
+        }
+
         // Both lease accounts are financed by CSI, not just the one whose label
         // is "Lease" — a curriculum order's invoice has to reach the right
         // Exhibit A too. App\Services\SupplierAccounts holds that mapping so the
         // store funnel and the requisition send cannot disagree about it.
         return SupplierAccounts::scheduleIsOpen($this->funding_account, $this->lease_schedule);
+    }
+
+    /**
+     * The purchase order this order goes to the vendor under: its own, or
+     * for a lease not yet attached, the one its schedule already uses.
+     */
+    public function purchaseOrderForSend(): ?PurchaseOrder
+    {
+        if ($this->purchase_order_id !== null) {
+            return $this->purchaseOrder;
+        }
+
+        return SupplierAccounts::needsSchedule($this->funding_account)
+            ? SchedulePurchaseOrder::for($this->lease_schedule)
+            : null;
     }
 
     /** The account, and for a lease the schedule it rides. */

@@ -51,7 +51,11 @@ class StoreOrdersApiTest extends TestCase
         );
     }
 
-    private function orderFor(User $requester, float $unitCost = 2100.00): StoreOrder
+    /**
+     * A pending order. It carries a purchase order unless told not to, since
+     * an order without one is held back from the vendor.
+     */
+    private function orderFor(User $requester, float $unitCost = 2100.00, bool $withPurchaseOrder = true): StoreOrder
     {
         $item = CatalogItem::create([
             'name' => 'MacBook Air | 13" | M5 | 16GB | 1TB | Silver',
@@ -70,6 +74,7 @@ class StoreOrdersApiTest extends TestCase
             'user_id' => $requester->id,
             'status' => 'pending',
             'program' => 'faculty',
+            'purchase_order_id' => $withPurchaseOrder ? PurchaseOrder::factory()->create()->id : null,
         ]);
 
         StoreOrderItem::create([
@@ -310,7 +315,7 @@ class StoreOrdersApiTest extends TestCase
     public function test_a_pending_order_cannot_be_attached_to_a_purchase_order()
     {
         $purchaseOrder = PurchaseOrder::factory()->create(['po_number' => 'P0099101']);
-        $order = $this->orderFor(User::factory()->create());
+        $order = $this->orderFor(User::factory()->create(), withPurchaseOrder: false);
 
         Passport::actingAs($this->procurement());
 
@@ -640,7 +645,7 @@ class StoreOrdersApiTest extends TestCase
         $this->assertSame(0, StoreOrder::count());
     }
 
-    public function test_approval_can_copy_the_requester_on_a_quote_request_without_a_po()
+    public function test_approval_can_copy_the_requester_on_a_quote_request()
     {
         Mail::fake();
         $requester = User::factory()->create();
@@ -656,7 +661,6 @@ class StoreOrdersApiTest extends TestCase
 
         Mail::assertSent(StoreVendorOrderMail::class, fn ($mail) => $mail->hasCc($requester->email));
         $this->assertNull($order->fresh()->confirmed_at);
-        $this->assertNull($order->fresh()->purchase_order_id);
         Mail::assertSent(StoreOrderStatusMail::class,
             fn ($mail) => $mail->event === 'ordered' && $mail->hasTo($requester->email));
     }
@@ -756,7 +760,7 @@ class StoreOrdersApiTest extends TestCase
         $earlier = $this->orderFor(User::factory()->create());
         $earlier->update(['status' => 'ordered', 'funding_account' => 'lease_admin', 'lease_schedule' => '100000-009', 'purchase_order_id' => $purchaseOrder->id]);
 
-        $order = $this->orderFor(User::factory()->create());
+        $order = $this->orderFor(User::factory()->create(), withPurchaseOrder: false);
 
         Passport::actingAs($this->procurement());
 
@@ -783,7 +787,7 @@ class StoreOrdersApiTest extends TestCase
                 'purchase_order_id' => PurchaseOrder::factory()->create(['po_number' => $number])->id]);
         }
 
-        $order = $this->orderFor(User::factory()->create());
+        $order = $this->orderFor(User::factory()->create(), withPurchaseOrder: false);
 
         Passport::actingAs($this->procurement());
 
@@ -794,5 +798,50 @@ class StoreOrdersApiTest extends TestCase
         ])->assertOk();
 
         $this->assertNull($order->fresh()->purchase_order_id);
+        $this->assertNull($order->fresh()->vendor_sent_at);
+        Mail::assertNotSent(StoreVendorOrderMail::class);
+    }
+
+    public function test_a_purchase_order_without_a_purchase_order_is_held_until_one_is_attached()
+    {
+        Mail::fake();
+
+        $order = $this->orderFor(User::factory()->create(), withPurchaseOrder: false);
+        $purchaseOrder = PurchaseOrder::factory()->create(['po_number' => 'P0099500']);
+
+        Passport::actingAs($this->procurement());
+
+        $this->postJson(route('api.store-orders.decide', $order->id), [
+            'decision' => 'approved',
+            'funding_account' => 'purchase_admin',
+        ])->assertOk()->assertJsonPath('payload.status', 'approved');
+
+        Mail::assertNotSent(StoreVendorOrderMail::class);
+
+        $this->postJson(route('api.store-orders.attach'), [
+            'orders' => [$order->id],
+            'purchase_order_id' => $purchaseOrder->id,
+        ])->assertOk();
+
+        $this->assertNotNull($order->fresh()->vendor_sent_at);
+        Mail::assertSent(StoreVendorOrderMail::class, fn ($mail) => str_contains($mail->envelope()->subject, 'P0099500'));
+    }
+
+    public function test_the_purchase_order_can_be_given_with_the_approval()
+    {
+        Mail::fake();
+
+        $order = $this->orderFor(User::factory()->create(), withPurchaseOrder: false);
+        $purchaseOrder = PurchaseOrder::factory()->create(['po_number' => 'P0099600']);
+
+        Passport::actingAs($this->procurement());
+
+        $this->postJson(route('api.store-orders.decide', $order->id), [
+            'decision' => 'approved',
+            'funding_account' => 'purchase_admin',
+            'purchase_order_id' => $purchaseOrder->id,
+        ])->assertOk()->assertJsonPath('payload.vendor_send.sent', true);
+
+        $this->assertSame($purchaseOrder->id, $order->fresh()->purchase_order_id);
     }
 }

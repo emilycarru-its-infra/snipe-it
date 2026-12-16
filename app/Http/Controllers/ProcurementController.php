@@ -179,6 +179,7 @@ class ProcurementController extends Controller
             'decision_notes' => 'nullable|string|max:65535',
             'funding_account' => 'nullable|string|in:'.implode(',', StoreOrder::fundingAccounts()),
             'lease_schedule' => 'nullable|string|max:32',
+            'purchase_order_id' => 'nullable|integer|exists:purchase_orders,id',
             'gl_code' => 'nullable|string|max:64',
         ]);
 
@@ -288,6 +289,7 @@ class ProcurementController extends Controller
         $validated = $request->validate([
             'funding_account' => 'nullable|string|in:'.implode(',', StoreOrder::fundingAccounts()),
             'lease_schedule' => 'nullable|string|max:32',
+            'purchase_order_id' => 'nullable|integer|exists:purchase_orders,id',
             'gl_code' => 'nullable|string|max:64',
         ]);
 
@@ -315,7 +317,8 @@ class ProcurementController extends Controller
         $order->update([
             'funding_account' => $account,
             'lease_schedule' => SupplierAccounts::needsSchedule($account) ? $schedule : null,
-        ] + (filled($validated['gl_code'] ?? null) ? ['gl_code' => trim($validated['gl_code'])] : []));
+        ] + (filled($validated['gl_code'] ?? null) ? ['gl_code' => trim($validated['gl_code'])] : [])
+          + (filled($validated['purchase_order_id'] ?? null) ? ['purchase_order_id' => (int) $validated['purchase_order_id']] : []));
 
         // An approved order was only waiting on this; it goes now.
         $vendor = app(StoreOrderDecision::class)->sendIfReady($order, auth()->user());

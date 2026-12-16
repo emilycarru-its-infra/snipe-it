@@ -305,6 +305,17 @@ class PurchaseOrder extends SnipeModel
     }
 
     /**
+     * Open purchase orders, newest first, for the store queue's picker.
+     * Remembered for the request: the picker renders once per order.
+     *
+     * @return \Illuminate\Support\Collection<int, self>
+     */
+    public static function openForStore()
+    {
+        return once(fn () => self::where('status', 'open')->orderByDesc('po_number')->get(['id', 'po_number']));
+    }
+
+    /**
      * Committed spend: the cost of every line item charged to this PO,
      * invoiced or not, plus any adjustment booked straight against it.
      * This is the figure compared against the budget.
