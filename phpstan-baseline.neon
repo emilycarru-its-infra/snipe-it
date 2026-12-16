@@ -3501,7 +3501,7 @@ parameters:
 		-
 			message: '#^Access to an undefined property App\\Models\\Maintenance\:\:\$asset\.$#'
 			identifier: property.notFound
-			count: 4
+			count: 5
 			path: app/Http/Controllers/MaintenancesController.php
 
 		-
