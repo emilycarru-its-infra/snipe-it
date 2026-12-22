@@ -4,7 +4,8 @@ LABEL maintainer="Brady Wetherington <bwetherington@grokability.com>"
 ARG GIT_SHA=""
 ENV ECU_BUILD_SHA=$GIT_SHA
 
-ARG PHP_MIN_VERSION=8.3.6-0ubuntu0.24.04.13
+# Ubuntu 24.04 security update USN-9888-1.
+ARG PHP_MIN_VERSION=8.3.6-0ubuntu0.24.04.15
 
 # No need to add `apt-get clean` here, reference:
 # - https://github.com/grokability/snipe-it/pull/9201
