@@ -62,6 +62,68 @@ class RecordObservationsTest extends TestCase
             'unit_cost' => '1249.9950', 'created_at' => '2026-05-01 08:00:00', 'parent_deleted' => false]], $this->rows($reader, 'store-order-items', 1));
     }
 
+    public function test_requisitions_return_every_field_and_report_deleted_rows(): void
+    {
+        $author = User::factory()->create();
+        $asset = Asset::factory()->create(['asset_tag' => 'EXAMPLE-REQ']);
+        $kept = DB::table('requisitions')->insertGetId(['requisition_number' => 'EXAMPLE-R1', 'title' => 'Example laptops', 'status' => 'requisitioned',
+            'fiscal_year' => 'FY27', 'capital_request_fy' => 'FY27', 'cost_center' => 'EX-1', 'funding_account' => 'lease_admin', 'default_gl_number' => 'EX-GL',
+            'needed_by' => '2026-06-30', 'gst_rate' => '0.05000', 'pst_rate' => '0.07000', 'shipping' => '12.3400',
+            'submitted_at' => '2026-05-02 09:00:00', 'requisitioned_at' => '2026-05-03 09:00:00', 'quote_number' => 'EXAMPLE-Q1',
+            'quote_total' => '2499.99', 'quote_expires_at' => '2026-06-15', 'order_cc' => 'someone@example.test',
+            'created_by' => $author->id, 'created_at' => '2026-05-01 08:00:00', 'updated_at' => '2026-05-03 09:00:00']);
+        $gone = DB::table('requisitions')->insertGetId(['title' => 'Gone', 'deleted_at' => '2026-05-04 00:00:00']);
+        $line = DB::table('requisition_items')->insertGetId(['requisition_id' => $kept, 'replaces_asset_id' => $asset->getKey(),
+            'description' => 'Example laptop', 'gl_number' => 'EX-GL-2', 'quantity' => 2, 'quoted_quantity' => 3, 'unit_cost' => '1249.9950',
+            'pst_applicable' => 0, 'sort_order' => 10, 'created_at' => '2026-05-01 08:00:00', 'updated_at' => '2026-05-01 08:00:00']);
+        $reader = User::factory()->create(['permissions' => '{"orders.view":"1"}']);
+
+        $rows = $this->rows($reader, 'requisitions', 2);
+        // Every column the table has, so a column added later is not left out unnoticed.
+        $this->assertEqualsCanonicalizing(DB::getSchemaBuilder()->getColumnListing('requisitions'), array_keys($rows[0]));
+        $this->assertSame((string) $kept, $rows[0]['id']);
+        $this->assertSame(['0.05000', '0.07000', '12.3400', '2499.99'],
+            [$rows[0]['gst_rate'], $rows[0]['pst_rate'], $rows[0]['shipping'], $rows[0]['quote_total']]);
+        $this->assertSame(['2026-06-30', '2026-05-02 09:00:00', '2026-06-15', (string) $author->id],
+            [$rows[0]['needed_by'], $rows[0]['submitted_at'], $rows[0]['quote_expires_at'], $rows[0]['created_by']]);
+        $this->assertSame([(string) $gone, '2026-05-04 00:00:00'], [$rows[1]['id'], $rows[1]['deleted_at']]);
+
+        $lines = $this->rows($reader, 'requisition-items', 1);
+        $this->assertEqualsCanonicalizing([...DB::getSchemaBuilder()->getColumnListing('requisition_items'), 'parent_deleted'], array_keys($lines[0]));
+        $this->assertSame([(string) $line, (string) $kept, (string) $asset->getKey(), 2, 3, '1249.9950', false, 10, false],
+            [$lines[0]['id'], $lines[0]['requisition_id'], $lines[0]['replaces_asset_id'], $lines[0]['quantity'], $lines[0]['quoted_quantity'],
+                $lines[0]['unit_cost'], $lines[0]['pst_applicable'], $lines[0]['sort_order'], $lines[0]['parent_deleted']]);
+    }
+
+    /** The two families a requisition is read through, with nothing but the permission store orders use. */
+    public function test_requisitions_are_read_only_and_need_the_order_permission(): void
+    {
+        $id = DB::table('requisitions')->insertGetId(['title' => 'Example', 'status' => 'draft']);
+        DB::table('requisition_items')->insert(['requisition_id' => $id, 'description' => 'Example line']);
+        $before = [DB::table('requisitions')->get()->toArray(), DB::table('requisition_items')->get()->toArray()];
+        $reader = User::factory()->create(['permissions' => '{"orders.view":"1"}']);
+        $stranger = User::factory()->create(['permissions' => '{"assets.view":"1","models.view":"1"}']);
+        $admin = User::factory()->superuser()->create();
+
+        foreach (['requisitions', 'requisition-items'] as $family) {
+            $this->actingAsForApi($stranger)->getJson(self::BASE.$family)->assertForbidden();
+            foreach (['postJson', 'putJson', 'patchJson', 'deleteJson'] as $write) {
+                foreach ([self::BASE.$family, self::BASE.$family.'/'.$id] as $path) {
+                    $status = $this->actingAsForApi($admin)->{$write}($path, ['title' => 'After', 'description' => 'After'])->status();
+                    $this->assertContains($status, [404, 405], $write.' '.$path);
+                }
+            }
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            $this->rows($reader, $family, 1);
+            foreach (DB::getQueryLog() as $query) {
+                $this->assertDoesNotMatchRegularExpression('/^\s*(insert|update|delete|replace)\b.*requisition/i', $query['query']);
+            }
+            DB::disableQueryLog();
+        }
+        $this->assertEquals($before, [DB::table('requisitions')->get()->toArray(), DB::table('requisition_items')->get()->toArray()]);
+    }
+
     public function test_deployment_items_mark_deleted_waves_and_keep_company_scope(): void
     {
         $this->settings->enableMultipleFullCompanySupport();
@@ -199,6 +261,7 @@ class RecordObservationsTest extends TestCase
             'buyout quotes' => ['asset-buyout-quotes', 'deployments.view', 'asset_buyouts', 'asset_buyout_quotes', 'asset_buyout_id'],
             'pickup assets' => ['lease-pickup-assets', 'deployments.view', 'lease_pickups', 'lease_pickup_assets', 'lease_pickup_id'],
             'store order items' => ['store-order-items', 'orders.view', 'store_orders', 'store_order_items', 'store_order_id'],
+            'requisition items' => ['requisition-items', 'orders.view', 'requisitions', 'requisition_items', 'requisition_id'],
         ];
     }
 
@@ -216,9 +279,11 @@ class RecordObservationsTest extends TestCase
             'asset_buyouts' => ['asset_id' => $asset->getKey(), 'status' => 'requested'],
             'lease_pickups' => ['status' => 'requested'],
             'store_orders' => ['status' => 'submitted'],
+            'requisitions' => ['title' => 'Example requisition'],
         ][$parentTable]);
         $child = fn (int $parentId) => DB::table($childTable)->insertGetId([$parentColumn => $parentId]
-            + ($childTable === 'lease_pickup_assets' ? ['asset_id' => $asset->getKey()] : []));
+            + ($childTable === 'lease_pickup_assets' ? ['asset_id' => $asset->getKey()] : [])
+            + ($childTable === 'requisition_items' ? ['description' => 'Example line'] : []));
 
         $visible = [$child($parent()) => false];
         if ($parentTable !== 'store_orders') {

@@ -88,8 +88,10 @@ class AssetModelsController extends Controller
             'models.deleted_at',
             'models.updated_at',
             'models.require_serial',
+            // The transformer names the replacement, so without its key every model reads as having none.
+            'models.refresh_catalog_item_id',
         ])
-            ->with('category', 'depreciation', 'manufacturer', 'fieldset.fields.defaultValues', 'adminuser')
+            ->with('category', 'refreshCatalogItem', 'depreciation', 'manufacturer', 'fieldset.fields.defaultValues', 'adminuser')
             ->withCount('assets as assets_count')
             ->withCount('availableAssets as remaining')
             ->withCount('assignedAssets as assets_assigned_count')
