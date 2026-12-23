@@ -49,29 +49,35 @@ class ProcurementObservationsTest extends TestCase
         Mail::fake();
         $person = User::factory()->create(['email' => 'excluded-person@example.test']);
         $supplier = Supplier::factory()->create(['name' => 'Excluded supplier label', 'email' => 'excluded-supplier@example.test']);
-        $po = PurchaseOrder::factory()->create(['supplier_id' => $supplier->id, 'budget' => '123456789.1234', 'title' => 'Example & retained budget', 'notes' => 'Excluded PO note']);
+        $po = PurchaseOrder::factory()->create(['supplier_id' => $supplier->id, 'budget' => '123456789.1234', 'title' => 'Example & retained budget', 'notes' => 'Kept & PO note', 'created_by' => $person->id]);
         $split = PurchaseOrder::factory()->create();
-        $order = Order::factory()->create(['purchase_order_id' => $po->id, 'supplier_id' => $supplier->id, 'created_by' => $person->id, 'order_cost' => '12345.6789', 'notes' => 'Excluded order note', 'is_planned' => false]);
-        $invoice = OrderInvoice::factory()->create(['order_id' => $order->id, 'purchase_order_id' => $split->id, 'subtotal' => '12345.6789', 'tax_gst' => null, 'approval_status' => 'approved', 'approved_by' => $person->id, 'approved_at' => '2026-10-01 12:34:56', 'notes' => 'Excluded invoice note']);
-        $line = OrderItem::factory()->create(['order_id' => $order->id, 'purchase_order_id' => $split->id, 'invoice_id' => $invoice->id, 'description' => 'Example & retained line', 'unit_cost' => '41.2051', 'warranty_cost' => null, 'quantity' => 3]);
-        $shipment = OrderShipment::factory()->create(['order_id' => $order->id, 'notes' => 'Excluded shipment note']);
+        $order = Order::factory()->create(['purchase_order_id' => $po->id, 'supplier_id' => $supplier->id, 'created_by' => $person->id, 'order_cost' => '12345.6789', 'notes' => 'Kept order note', 'internal_order_number' => 'EX-INT-1', 'order_cc' => 'excluded-copy@example.test', 'is_planned' => false]);
+        $invoice = OrderInvoice::factory()->create(['order_id' => $order->id, 'purchase_order_id' => $split->id, 'subtotal' => '12345.6789', 'tax_gst' => null, 'approval_status' => 'approved', 'approved_by' => $person->id, 'approved_at' => '2026-10-01 12:34:56', 'notes' => 'Kept invoice note']);
+        $line = OrderItem::factory()->create(['order_id' => $order->id, 'purchase_order_id' => $split->id, 'invoice_id' => $invoice->id, 'description' => 'Example & retained line', 'unit_cost' => '41.2051', 'warranty_cost' => null, 'quantity' => 3, 'quoted_quantity' => 4]);
+        $shipment = OrderShipment::factory()->create(['order_id' => $order->id, 'notes' => 'Kept shipment note']);
         $before = [$po->fresh()->getRawOriginal(), $order->fresh()->getRawOriginal(), $invoice->fresh()->getRawOriginal(), $line->fresh()->getRawOriginal()];
         $this->actingAsForApi($this->reader());
         $responses = [];
         foreach (self::FAMILIES as $family) {
             $responses[$family] = $this->getJson($this->url($family))->assertOk();
             $this->assertTrue($responses[$family]->headers->hasCacheControlDirective('no-store'));
-            foreach (['excluded-person@example.test', 'excluded-supplier@example.test', 'Excluded supplier label', 'Excluded PO note', 'Excluded order note', 'Excluded invoice note', 'Excluded shipment note'] as $excluded) {
+            foreach (['excluded-person@example.test', 'excluded-supplier@example.test', 'Excluded supplier label', 'excluded-copy@example.test'] as $excluded) {
                 $this->assertStringNotContainsString($excluded, $responses[$family]->getContent());
             }
             $this->assertArrayNotHasKey('currency', $responses[$family]->json('rows.0'));
-            $this->assertArrayNotHasKey('created_by', $responses[$family]->json('rows.0'));
-            $this->assertArrayNotHasKey('approved_by', $responses[$family]->json('rows.0'));
+            $this->assertArrayNotHasKey('order_cc', $responses[$family]->json('rows.0'));
+            $this->assertArrayNotHasKey('order_cc_users', $responses[$family]->json('rows.0'));
         }
         $responses['purchase-orders']->assertJsonPath('rows.0.budget', '123456789.1234')->assertJsonPath('rows.0.title', 'Example & retained budget');
         $responses['orders']->assertJsonPath('rows.0.observed_line_count', '1')->assertJsonPath('rows.0.observed_invoice_count', '1')->assertJsonPath('rows.0.order_cost', '12345.6789')->assertJsonPath('rows.0.purchase_order_id', (string) $po->id)->assertJsonPath('rows.0.supplier_id', (string) $supplier->id)->assertJsonPath('rows.0.is_planned', '0');
         $responses['order-lines']->assertJsonPath('rows.0.purchase_order_id', (string) $split->id)->assertJsonPath('rows.0.invoice_id', (string) $invoice->id)->assertJsonPath('rows.0.unit_cost', '41.2051')->assertJsonPath('rows.0.warranty_cost', null)->assertJsonPath('rows.0.description', 'Example & retained line');
         $responses['order-invoices']->assertJsonPath('rows.0.subtotal', '12345.6789')->assertJsonPath('rows.0.tax_gst', null)->assertJsonPath('rows.0.approval_status', 'approved')->assertJsonPath('rows.0.approved_at', '2026-10-01 12:34:56');
+        // A note is stored text, and a person is only the id the import crosswalk maps.
+        $responses['purchase-orders']->assertJsonPath('rows.0.notes', 'Kept & PO note')->assertJsonPath('rows.0.created_by', (string) $person->id);
+        $responses['orders']->assertJsonPath('rows.0.notes', 'Kept order note')->assertJsonPath('rows.0.created_by', (string) $person->id)->assertJsonPath('rows.0.internal_order_number', 'EX-INT-1')->assertJsonPath('rows.0.eta_request_count', '0');
+        $responses['order-lines']->assertJsonPath('rows.0.quoted_quantity', '4')->assertJsonPath('rows.0.replaces_asset_id', null);
+        $responses['order-invoices']->assertJsonPath('rows.0.notes', 'Kept invoice note')->assertJsonPath('rows.0.approved_by', (string) $person->id);
+        $responses['order-shipments']->assertJsonPath('rows.0.notes', 'Kept shipment note');
         $this->assertSame($before, [$po->fresh()->getRawOriginal(), $order->fresh()->getRawOriginal(), $invoice->fresh()->getRawOriginal(), $line->fresh()->getRawOriginal()]);
         Mail::assertNothingSent();
     }
@@ -132,14 +138,14 @@ class ProcurementObservationsTest extends TestCase
         $order = Order::factory()->create();
         $shipment = OrderShipment::factory()->create(['order_id' => $order->id,
             'tracking_number' => 'EXAMPLE-TRACK', 'tracking_carrier' => 'Example carrier',
-            'shipped_date' => '2026-09-01', 'received_date' => null, 'notes' => 'Excluded shipment note']);
+            'shipped_date' => '2026-09-01', 'received_date' => null, 'notes' => 'Kept shipment note']);
         $line = OrderItem::factory()->create(['order_id' => $order->id, 'shipment_id' => $shipment->id, 'received_at' => null]);
         $before = [$shipment->fresh()->getRawOriginal(), $line->fresh()->getRawOriginal()];
         $this->actingAsForApi($this->reader());
         $response = $this->getJson($this->url('order-shipments'))->assertOk()->assertExactJson(['total' => 1, 'rows' => [[
             'id' => (string) $shipment->id, 'order_id' => (string) $order->id,
             'tracking_number' => 'EXAMPLE-TRACK', 'tracking_carrier' => 'Example carrier',
-            'shipped_date' => '2026-09-01', 'received_date' => null,
+            'shipped_date' => '2026-09-01', 'received_date' => null, 'notes' => 'Kept shipment note',
         ]]]);
         $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
         $this->getJson($this->url('orders'))->assertOk()->assertJsonPath('rows.0.observed_shipment_count', '1');
