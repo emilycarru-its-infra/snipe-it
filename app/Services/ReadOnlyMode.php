@@ -4,6 +4,9 @@ namespace App\Services;
 
 use App\Exceptions\ReadOnlyException;
 use Illuminate\Database\Connection;
+use Illuminate\Database\Events\ConnectionEstablished;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 
 /**
  * SNIPE_READ_ONLY: people can sign in and look, and nothing can change a record.
@@ -27,7 +30,14 @@ class ReadOnlyMode
         return (bool) config('app.read_only');
     }
 
-    public static function guard(Connection $connection): void
+    /** Guard every connection, including one made again after a purge. */
+    public static function register(): void
+    {
+        array_map(self::guard(...), DB::getConnections());
+        Event::listen(ConnectionEstablished::class, fn ($event) => self::guard($event->connection));
+    }
+
+    private static function guard(Connection $connection): void
     {
         $connection->beforeExecuting(function (string $query) {
             if (self::enabled() && ! self::allows($query)) {

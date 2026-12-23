@@ -30,7 +30,6 @@ use App\Services\ReadOnlyMode;
 use App\Services\Settings\Preferences;
 use Illuminate\Pagination\Paginator;
 use Illuminate\Routing\UrlGenerator;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
@@ -84,7 +83,7 @@ class AppServiceProvider extends ServiceProvider
             }
         }
 
-        ReadOnlyMode::guard(DB::connection());
+        ReadOnlyMode::register();
 
         Paginator::useBootstrap();
 
