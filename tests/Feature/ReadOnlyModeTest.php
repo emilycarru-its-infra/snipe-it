@@ -22,12 +22,14 @@ class ReadOnlyModeTest extends TestCase
         parent::setUp();
         $this->asset = Asset::factory()->create(['name' => 'Before']);
         $this->admin = User::factory()->superuser()->create();
-        config(['app.read_only' => true]);
+        config(['app.read_only' => true, 'hashing.rehash_on_login' => false]);
+        // The factories above already built the session guard with the old setting.
+        $this->app['auth']->forgetGuards();
     }
 
     protected function tearDown(): void
     {
-        config(['app.read_only' => false]);
+        config(['app.read_only' => false, 'hashing.rehash_on_login' => true]);
         parent::tearDown();
     }
 
@@ -59,6 +61,19 @@ class ReadOnlyModeTest extends TestCase
         $this->post('/login', ['username' => $this->admin->username, 'password' => 'password'])->assertRedirect();
         $this->assertAuthenticatedAs($this->admin);
         $this->assertNotNull($this->admin->fresh()->last_login);
+    }
+
+    public function test_the_setting_stops_the_password_rehash_that_would_block_sign_in()
+    {
+        $this->assertTrue((require config_path('hashing.php'))['rehash_on_login']);
+        putenv('SNIPE_READ_ONLY=true');
+        $_ENV['SNIPE_READ_ONLY'] = $_SERVER['SNIPE_READ_ONLY'] = 'true';
+        try {
+            $this->assertFalse((require config_path('hashing.php'))['rehash_on_login']);
+        } finally {
+            putenv('SNIPE_READ_ONLY');
+            unset($_ENV['SNIPE_READ_ONLY'], $_SERVER['SNIPE_READ_ONLY']);
+        }
     }
 
     public function test_only_backups_stay_scheduled()

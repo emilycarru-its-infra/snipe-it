@@ -7,6 +7,8 @@ use Illuminate\Database\Connection;
 use Illuminate\Database\Events\ConnectionEstablished;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 /**
  * SNIPE_READ_ONLY: people can sign in and look, and nothing can change a record.
@@ -41,6 +43,8 @@ class ReadOnlyMode
     {
         $connection->beforeExecuting(function (string $query) {
             if (self::enabled() && ! self::allows($query)) {
+                // The statement holds placeholders, not values.
+                Log::warning('Read-only mode refused: '.Str::limit($query, 200));
                 throw new ReadOnlyException;
             }
         });
