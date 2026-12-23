@@ -43,7 +43,7 @@ class RecordObservationsTest extends TestCase
         $order = DB::table('store_orders')->insertGetId(['user_id' => $requester->id, 'status' => 'quoted', 'program' => 'example',
             'quote_total' => '2499.9900', 'quote_expires_at' => '2026-06-30', 'shipped_at' => '2026-05-02 14:00:00', 'created_at' => '2026-05-01 08:00:00']);
         $item = DB::table('store_order_items')->insertGetId(['store_order_id' => $order, 'description' => 'Example laptop',
-            'vendor_sku' => 'EXAMPLE-SKU-1', 'quantity' => 2, 'unit_cost' => '1249.9950', 'created_at' => '2026-05-01 08:00:00']);
+            'vendor_sku' => 'EXAMPLE-SKU-1', 'quantity' => 2, 'quoted_quantity' => 3, 'unit_cost' => '1249.9950', 'created_at' => '2026-05-01 08:00:00']);
         $reader = User::factory()->create(['permissions' => '{"orders.view":"1"}']);
 
         $orders = $this->rows($reader, 'store-orders', 1);
@@ -58,7 +58,7 @@ class RecordObservationsTest extends TestCase
         $this->assertNull($orders[0]['decided_by']);
 
         $this->assertSame([['id' => (string) $item, 'store_order_id' => (string) $order, 'catalog_item_id' => null,
-            'description' => 'Example laptop', 'vendor_sku' => 'EXAMPLE-SKU-1', 'mfr_part_number' => null, 'quantity' => 2,
+            'description' => 'Example laptop', 'vendor_sku' => 'EXAMPLE-SKU-1', 'mfr_part_number' => null, 'quantity' => 2, 'quoted_quantity' => 3,
             'unit_cost' => '1249.9950', 'created_at' => '2026-05-01 08:00:00', 'parent_deleted' => false]], $this->rows($reader, 'store-order-items', 1));
     }
 
