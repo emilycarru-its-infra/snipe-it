@@ -98,6 +98,15 @@ class Handler extends ExceptionHandler
             return redirect()->back()->withInput()->with('error', trans('validation.date', ['attribute' => 'date']));
         }
 
+        // Read-only mode: say so, whichever way the change was attempted
+        if ($e instanceof ReadOnlyException) {
+            if ($request->ajax() || $request->wantsJson() || $request->is('api/*')) {
+                return response()->json(Helper::formatStandardApiResponse('error', null, $e->getMessage()), 423);
+            }
+
+            return response()->view('errors.423', [], 423);
+        }
+
         // Handle API requests that fail
         if ($request->ajax() || $request->wantsJson()) {
 

@@ -3693,6 +3693,14 @@
                             </div>
                         @endif
 
+                        @if (config('app.read_only'))
+                            <div class="col-md-12">
+                                <div class="callout callout-info" role="status">
+                                    {{ trans('general.read_only_message') }}
+                                </div>
+                            </div>
+                        @endif
+
                         @include('notifications')
                     </div>
 

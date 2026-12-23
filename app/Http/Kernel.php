@@ -5,6 +5,7 @@ namespace App\Http;
 use App\Http\Middleware\AssetCountForSidebar;
 use App\Http\Middleware\CheckColorSettings;
 use App\Http\Middleware\CheckForDebug;
+use App\Http\Middleware\CheckForReadOnly;
 use App\Http\Middleware\CheckForSetup;
 use App\Http\Middleware\CheckForTwoFactor;
 use App\Http\Middleware\CheckLocale;
@@ -58,6 +59,7 @@ class Kernel extends HttpKernel
         ShareErrorsFromSession::class,
         CheckForSetup::class,
         CheckForDebug::class,
+        CheckForReadOnly::class,
         ConvertEmptyStringsToNull::class,
         TrimStrings::class,
         SecurityHeaders::class,

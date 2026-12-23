@@ -712,6 +712,8 @@ return [
     'permission_denied_superuser_demo' => 'Permission denied. You cannot update user information for superadmins on the demo.',
     'pwd_reset_not_sent' => 'User is not activated, is LDAP synced, or does not have an email address',
     'error_sending_email' => 'Error sending email',
+    'read_only_headline' => 'Snipe-IT is read-only',
+    'read_only_message' => 'Snipe-IT is read-only. You can look things up and run reports, but nothing can be changed here.',
     'error_403_headline' => 'You do not have access to this page',
     'error_403_message' => 'Your account is not authorized to view this. If you believe you should have access, contact your administrator.',
     'error_404_headline' => 'Page not found',

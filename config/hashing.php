@@ -49,4 +49,16 @@ return [
         'time' => env('ARGON_TIME', 2),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Rehash On Login
+    |--------------------------------------------------------------------------
+    |
+    | Signing in re-saves a password hashed with older settings. Read-only mode
+    | allows no such write, so it would refuse the sign-in instead.
+    |
+    */
+
+    'rehash_on_login' => ! env('SNIPE_READ_ONLY', false),
+
 ];
