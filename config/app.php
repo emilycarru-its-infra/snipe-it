@@ -140,6 +140,18 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Read-only mode
+    |--------------------------------------------------------------------------
+    |
+    | People can still sign in, look things up and export. Nothing can change a
+    | record: not the site, the API, the scheduler or an artisan command.
+    |
+    */
+
+    'read_only' => env('SNIPE_READ_ONLY', false),
+
+    /*
+    |--------------------------------------------------------------------------
     | Application URL
     |--------------------------------------------------------------------------
     |

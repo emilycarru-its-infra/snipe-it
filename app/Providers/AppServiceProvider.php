@@ -26,9 +26,11 @@ use App\Observers\MaintenanceObserver;
 use App\Observers\SettingObserver;
 use App\Observers\UserObserver;
 use App\Services\Leasing\LessorGuard;
+use App\Services\ReadOnlyMode;
 use App\Services\Settings\Preferences;
 use Illuminate\Pagination\Paginator;
 use Illuminate\Routing\UrlGenerator;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
@@ -81,6 +83,8 @@ class AppServiceProvider extends ServiceProvider
                 Log::error('Your APP_URL in your .env is misconfigured - it is: '.config('app.url').'. Many things will work strangely unless you fix it.');
             }
         }
+
+        ReadOnlyMode::guard(DB::connection());
 
         Paginator::useBootstrap();
 

@@ -3,6 +3,7 @@
 namespace App\Console;
 
 use App\Models\Setting;
+use App\Services\ReadOnlyMode;
 use App\Services\Settings\Preferences;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Console\Kernel as ConsoleKernel;
@@ -19,6 +20,15 @@ class Kernel extends ConsoleKernel
      */
     protected function schedule(Schedule $schedule)
     {
+        // Read-only: the jobs that send mail record what they sent, and could
+        // not, so they would send it again on every run. Only backups go on.
+        if (ReadOnlyMode::enabled()) {
+            $schedule->command('snipeit:backup')->weekly();
+            $schedule->command('backup:clean')->daily();
+
+            return;
+        }
+
         if (Setting::getSettings()?->alerts_enabled === 1) {
             $schedule->command('snipeit:inventory-alerts')->daily();
             $schedule->command('snipeit:expiring-alerts')->daily();
