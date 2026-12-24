@@ -4,6 +4,7 @@ namespace Tests\Feature\AssetModels\Api;
 
 use App\Models\Asset;
 use App\Models\AssetModel;
+use App\Models\CatalogItem;
 use App\Models\User;
 use Illuminate\Testing\Fluent\AssertableJson;
 use Tests\TestCase;
@@ -40,6 +41,19 @@ class IndexAssetModelsTest extends TestCase
                 'rows',
             ])
             ->assertJson(fn (AssertableJson $json) => $json->has('rows', 3)->etc());
+    }
+
+    public function test_asset_model_index_names_each_models_replacement()
+    {
+        $item = CatalogItem::create(['name' => 'Example replacement', 'unit_cost' => 1000, 'price_type' => 'quoted', 'product_type' => 'standard', 'is_active' => true]);
+        $linked = AssetModel::factory()->create(['refresh_catalog_item_id' => $item->id]);
+        $plain = AssetModel::factory()->create();
+
+        $rows = collect($this->actingAsForApi(User::factory()->superuser()->create())
+            ->getJson(route('api.models.index', ['limit' => '20']))->assertOk()->json('rows'))->keyBy('id');
+
+        $this->assertSame($item->id, $rows[$linked->id]['refresh_catalog_item']['id']);
+        $this->assertNull($rows[$plain->id]['refresh_catalog_item']);
     }
 
     public function test_asset_model_index_search_returns_expected_asset_models()
