@@ -77,6 +77,43 @@ class CatalogRecordObservationsTest extends TestCase
         $this->assertSame('2026-04-01 00:00:00', $rows[(string) $gone]['deleted_at']);
     }
 
+    public function test_the_store_catalogue_keeps_every_product_with_its_own_state(): void
+    {
+        $shown = DB::table('catalog_items')->insertGetId(['name' => 'Example Book 14', 'description' => 'Example text',
+            'category' => 'Laptops', 'family' => 'Example Book', 'screen_size' => '14', 'chip' => 'X1', 'spec_cpu' => '10-core CPU',
+            'ram_gb' => 24, 'storage' => '1TB', 'color' => 'Silver', 'warranty_months' => 36, 'vendor_sku' => 'EX-100',
+            'unit_cost' => '1234.5000', 'price_type' => 'quoted', 'expires_at' => '2026-06-30', 'is_active' => 1,
+            'show_in_store' => 1, 'image' => 'example.png', 'store_sort' => 20, 'created_at' => '2026-01-02 10:00:00']);
+        $retired = DB::table('catalog_items')->insertGetId(['name' => 'Example Retired', 'estimated_cost' => '10.0000', 'is_active' => 0]);
+        $gone = DB::table('catalog_items')->insertGetId(['name' => 'Example Deleted', 'deleted_at' => '2026-04-01 00:00:00']);
+        $all = DB::table('catalog_items')->count();
+
+        $rows = collect($this->rows(User::factory()->create(['permissions' => '{"orders.view":"1"}']), 'store-catalog', $all))->keyBy('id');
+
+        $row = $rows[(string) $shown];
+        $this->assertSame(['Example Book', '14', 'X1', '10-core CPU', 24, '1TB', 'Silver', 36, '1234.5000', '2026-06-30', 'example.png', 20],
+            [$row['family'], $row['screen_size'], $row['chip'], $row['spec_cpu'], $row['ram_gb'], $row['storage'], $row['color'],
+                $row['warranty_months'], $row['unit_cost'], $row['expires_at'], $row['image'], $row['store_sort']]);
+        $this->assertSame([true, true, false, null], [$row['is_active'], $row['show_in_store'], $row['self_serve'], $row['deleted_at']]);
+        $this->assertFalse($rows[(string) $retired]['is_active']);
+        $this->assertFalse($rows[(string) $retired]['show_in_store']);
+        $this->assertSame('2026-04-01 00:00:00', $rows[(string) $gone]['deleted_at']);
+
+        $this->actingAsForApi(User::factory()->create())->getJson(self::BASE.'store-catalog')->assertForbidden();
+    }
+
+    public function test_store_approvers_are_user_ids_for_a_superuser_only(): void
+    {
+        $approver = User::factory()->create();
+        $id = DB::table('store_approvers')->insertGetId(['user_id' => $approver->id, 'created_at' => '2026-01-02 10:00:00']);
+
+        $this->assertSame([['id' => (string) $id, 'user_id' => (string) $approver->id, 'created_by' => null,
+            'created_at' => '2026-01-02 10:00:00']], $this->rows(User::factory()->superuser()->create(), 'store-approvers', 1));
+
+        $this->actingAsForApi(User::factory()->create(['permissions' => '{"orders.view":"1"}']))
+            ->getJson(self::BASE.'store-approvers')->assertForbidden();
+    }
+
     public function test_departments_keep_deleted_rows_inside_the_company_scope(): void
     {
         $this->settings->enableMultipleFullCompanySupport();
