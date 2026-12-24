@@ -75,6 +75,9 @@ class ContractsTransformer
             'assets_count'    => (int) ($contract->assets_count ?? $contract->assets()->count()),
             'serials_count'   => (int) ($contract->serials_count ?? $contract->serials()->count()),
             'tdx_modified_date' => Helper::getFormattedDateObject($contract->tdx_modified_date, 'datetime'),
+            'last_renewal_alert_30d_at' => Helper::getFormattedDateObject($contract->last_renewal_alert_30d_at, 'datetime'),
+            'last_renewal_alert_14d_at' => Helper::getFormattedDateObject($contract->last_renewal_alert_14d_at, 'datetime'),
+            'last_renewal_alert_expired_at' => Helper::getFormattedDateObject($contract->last_renewal_alert_expired_at, 'datetime'),
             'created_by' => $contract->adminuser ? [
                 'id'   => (int) $contract->adminuser->id,
                 'name' => e($contract->adminuser->display_name),
