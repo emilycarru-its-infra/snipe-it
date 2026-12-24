@@ -154,7 +154,7 @@ class WorkflowObservationsTest extends TestCase
             'payment_method' => 'payroll_deduction', 'installment_count' => 12,
             'installment_amount' => '10.1234', 'signed_at' => '2026-10-12 13:14:15',
             'pdf_path' => 'private/excluded-unsigned.pdf', 'signed_pdf_path' => 'private/excluded-signed.pdf',
-            'notes' => 'Excluded private ledger note',
+            'notes' => 'Example ledger note',
         ]);
         $before = $agreement->fresh()->getRawOriginal();
         $reader = User::factory()->create(['permissions' => '{"orders.view":"1"}']);
@@ -165,7 +165,9 @@ class WorkflowObservationsTest extends TestCase
             'base_program_price', 'device_cost', 'top_up_amount', 'buyout_cost', 'payment_method',
             'installment_count', 'installment_amount', 'balance_paid', 'balance_remaining',
             'terms_accepted_at', 'signed_at', 'pickup_instructions_sent_at', 'pickup_instructions_sending_at', 'sent_to_payroll_at', 'deployed_at', 'closed_at',
-            'cancelled_at', 'created_at', 'updated_at', 'pdf_reference_present', 'signed_pdf_reference_present'], array_keys($row));
+            'cancelled_at', 'created_at', 'updated_at', 'pdf_reference_present', 'signed_pdf_reference_present',
+            'notes', 'reminders_sent', 'last_reminder_sent_at', 'cancelled_by_id', 'cancellation_reason', 'sent_to_payroll_by_id',
+            'signature_requested_at', 'requested_terms_title', 'requested_terms_body'], array_keys($row));
         $this->assertSame((string) $agreement->id, $row['id']);
         $this->assertSame((string) $person->id, $row['user_id']);
         $this->assertSame((string) $asset->id, $row['asset_id']);
@@ -178,10 +180,42 @@ class WorkflowObservationsTest extends TestCase
         $this->assertSame('2026-10-12 13:14:15', $row['signed_at']);
         $this->assertTrue($row['pdf_reference_present']);
         $this->assertTrue($row['signed_pdf_reference_present']);
-        foreach (['excluded@example.test', 'private/excluded', 'Excluded private', $asset->serial] as $excluded) {
+        foreach (['excluded@example.test', 'private/excluded', $asset->serial] as $excluded) {
             $this->assertStringNotContainsString($excluded, $response->getContent());
         }
         $this->assertSame($before, $agreement->fresh()->getRawOriginal());
+        Mail::assertNothingSent();
+    }
+
+    public function test_a_request_out_for_signature_keeps_its_date_reminders_and_captured_words(): void
+    {
+        Mail::fake();
+        $person = User::factory()->create();
+        $asset = Asset::factory()->create();
+        $request = new \App\Models\CheckoutAcceptance;
+        $request->checkoutable()->associate($asset);
+        $request->assignedTo()->associate($person);
+        $request->eula_text_override = 'Example words as they were sent.';
+        $request->save();
+        \App\Models\CheckoutAcceptance::whereKey($request->id)->update(['created_at' => '2026-12-01 09:10:11']);
+        $facts = ['agreement_type' => 'purchase', 'user_id' => $person->id, 'asset_id' => $asset->id, 'buyout_cost' => '412.50'];
+        $sent = UserAgreement::create($facts + ['lifecycle_stage' => 'agreement_sent', 'checkout_acceptance_id' => $request->id,
+            'notes' => 'Example note', 'reminders_sent' => 2, 'last_reminder_sent_at' => '2026-12-08 09:10:11']);
+        UserAgreement::create($facts + ['lifecycle_stage' => 'quoted']);
+        $before = $sent->fresh()->getRawOriginal();
+        $this->actingAsForApi(User::factory()->create(['permissions' => '{"orders.view":"1"}']))
+            ->getJson('/api/v1/workflow-observations/user-agreements')->assertOk()
+            ->assertJsonPath('rows.0.signature_requested_at', '2026-12-01 09:10:11')
+            ->assertJsonPath('rows.0.requested_terms_title', UserAgreement::eulaTitle('purchase'))
+            ->assertJsonPath('rows.0.requested_terms_body', 'Example words as they were sent.')
+            ->assertJsonPath('rows.0.reminders_sent', 2)
+            ->assertJsonPath('rows.0.last_reminder_sent_at', '2026-12-08 09:10:11')
+            ->assertJsonPath('rows.0.notes', 'Example note')
+            ->assertJsonPath('rows.1.signature_requested_at', null)
+            ->assertJsonPath('rows.1.requested_terms_title', null)
+            ->assertJsonPath('rows.1.requested_terms_body', null)
+            ->assertJsonPath('rows.1.reminders_sent', 0);
+        $this->assertSame($before, $sent->fresh()->getRawOriginal());
         Mail::assertNothingSent();
     }
 
