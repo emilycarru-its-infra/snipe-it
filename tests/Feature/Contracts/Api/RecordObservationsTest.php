@@ -124,6 +124,44 @@ class RecordObservationsTest extends TestCase
         $this->assertEquals($before, [DB::table('requisitions')->get()->toArray(), DB::table('requisition_items')->get()->toArray()]);
     }
 
+    public function test_requisitions_and_their_items_keep_company_scope(): void
+    {
+        $this->settings->enableMultipleFullCompanySupport();
+        $companies = [Company::factory()->create(), Company::factory()->create()];
+        $made = [];
+        foreach ($companies as $company) {
+            // A deleted requisition is as private as a live one.
+            foreach ([null, '2026-01-01 00:00:00'] as $deleted) {
+                $requisition = DB::table('requisitions')->insertGetId(['title' => 'Example', 'company_id' => $company->getKey(),
+                    'internal_comments' => 'Comment of company '.$company->getKey(), 'deleted_at' => $deleted]);
+                $item = DB::table('requisition_items')->insertGetId(['requisition_id' => $requisition,
+                    'description' => 'Example line', 'notes' => 'Note of company '.$company->getKey()]);
+                $made[$company->getKey()]['requisitions'][] = (string) $requisition;
+                $made[$company->getKey()]['requisition-items'][] = (string) $item;
+            }
+        }
+        $unowned = DB::table('requisitions')->insertGetId(['title' => 'No company']);
+        DB::table('requisition_items')->insert(['requisition_id' => $unowned, 'description' => 'Example line']);
+
+        foreach ([$companies, array_reverse($companies)] as [$own, $other]) {
+            $reader = User::factory()->create(['company_id' => $own->getKey(), 'permissions' => '{"orders.view":"1"}']);
+            foreach (['requisitions', 'requisition-items'] as $family) {
+                // Only the reader's own: not the other company's, nor one with no company, as orders are scoped.
+                $this->assertSame($made[$own->getKey()][$family], array_column($this->rows($reader, $family, 2), 'id'));
+                $this->assertStringNotContainsString('of company '.$other->getKey().'"',
+                    $this->actingAsForApi($reader)->getJson(self::BASE.$family)->getContent());
+            }
+        }
+        foreach (['requisitions', 'requisition-items'] as $family) {
+            $this->rows(User::factory()->superuser()->create(), $family, 5);
+        }
+        // Without full multiple company support every reader with the permission sees them all.
+        $this->settings->disableMultipleFullCompanySupport();
+        foreach (['requisitions', 'requisition-items'] as $family) {
+            $this->rows($reader, $family, 5);
+        }
+    }
+
     public function test_deployment_items_mark_deleted_waves_and_keep_company_scope(): void
     {
         $this->settings->enableMultipleFullCompanySupport();
@@ -279,7 +317,7 @@ class RecordObservationsTest extends TestCase
             'asset_buyouts' => ['asset_id' => $asset->getKey(), 'status' => 'requested'],
             'lease_pickups' => ['status' => 'requested'],
             'store_orders' => ['status' => 'submitted'],
-            'requisitions' => ['title' => 'Example requisition'],
+            'requisitions' => ['title' => 'Example requisition', 'company_id' => $own->getKey()],
         ][$parentTable]);
         $child = fn (int $parentId) => DB::table($childTable)->insertGetId([$parentColumn => $parentId]
             + ($childTable === 'lease_pickup_assets' ? ['asset_id' => $asset->getKey()] : [])
@@ -294,6 +332,9 @@ class RecordObservationsTest extends TestCase
         if ($parentTable === 'asset_buyouts') {
             // The parent's own asset is in another company, so neither it nor its quotes show.
             $hidden[] = $child($parent(['asset_id' => $foreign->getKey()]));
+        }
+        if ($parentTable === 'requisitions') {
+            $hidden[] = $child($parent(['company_id' => $other->getKey()]));
         }
         // A child whose parent row no longer exists has nothing to inherit visibility from.
         $hidden[] = $child(999999);
