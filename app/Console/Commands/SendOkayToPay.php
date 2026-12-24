@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Services\Leasing\ClaimLockMissing;
 use App\Services\Leasing\OkayToPay;
 use Illuminate\Console\Command;
 
@@ -19,10 +20,18 @@ class SendOkayToPay extends Command
 
     public function handle(OkayToPay $okayToPay): int
     {
-        $counts = $okayToPay->dispatchDue();
+        try {
+            $counts = $okayToPay->dispatchDue();
+        } catch (ClaimLockMissing $e) {
+            $this->error($e->getMessage().' Nothing was sent.');
 
-        $this->info(sprintf('mode=%s sent=%d held=%d reminded=%d', $okayToPay->mode(), $counts['sent'], $counts['held'], $counts['reminded']));
+            return self::FAILURE;
+        }
 
-        return self::SUCCESS;
+        $this->info(sprintf('mode=%s sent=%d held=%d reminded=%d failed=%d stuck=%d', $okayToPay->mode(),
+            $counts['sent'], $counts['held'], $counts['reminded'], $counts['failed'], $counts['stuck']));
+
+        // The rest still ran. The scheduler reports this and runs the next pass as usual.
+        return $counts['failed'] ? self::FAILURE : self::SUCCESS;
     }
 }

@@ -43,6 +43,7 @@ return [
     'not_received' => 'Not received',
     'receive' => 'Receive',
     'unreceive' => 'Undo receive',
+    'confirm_received' => 'Confirm all :quantity billed arrived, for the OK to pay',
     'received_count' => ':received of :total received',
     'shipments' => 'Shipments',
     'shipment' => 'Shipment',

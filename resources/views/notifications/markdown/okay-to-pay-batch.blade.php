@@ -1,7 +1,7 @@
 @component('mail::message')
 {{ trans('mail.okay_to_pay_greeting') }}
 
-{{ trans('mail.okay_to_pay_batch_intro', ['order' => $order->order_number, 'supplier' => $order->supplier?->name, 'schedule' => $order->lease_schedule]) }}
+{{ trans($purchase ? 'mail.okay_to_pay_purchase_batch_intro' : 'mail.okay_to_pay_batch_intro', ['purchase_order' => $purchase_order, 'order' => $order->order_number, 'supplier' => $order->supplier?->name, 'schedule' => $order->lease_schedule]) }}
 
 <x-mail::table>
 
@@ -16,12 +16,12 @@
 **{{ trans('mail.okay_to_pay_batch_total', ['total' => $total]) }}**
 
 @foreach ($sections as $section)
-<h2>{{ $section['invoice']->invoice_number }}</h2>
+<h2>{{ $section['heading'] }}</h2>
 
 @if ($section['custom_body'] !== null)
 {!! $section['custom_body'] !!}
 @else
-{{ trans('mail.okay_to_pay_ok', ['invoice' => $section['invoice']->invoice_number, 'total' => $section['amounts']['total']]) }}
+{{ trans($purchase ? 'mail.okay_to_pay_purchase_ok' : 'mail.okay_to_pay_ok', ['purchase_order' => $section['purchase_order'], 'invoice' => $section['invoice']->invoice_number, 'total' => $section['amounts']['total']]) }}
 
 <x-mail::table>
 

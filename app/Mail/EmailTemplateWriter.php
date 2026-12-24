@@ -124,7 +124,8 @@ class EmailTemplateWriter
         // An email to a lessor may reach nobody outside the university but
         // that lessor. Checked against the lessor this save leaves in force,
         // so changing the lessor and the list together is judged as a pair.
-        if (isset($entry['lessor'])) {
+        // An internal-only email may reach nobody outside the university.
+        if (self::restrictsRecipients($entry)) {
             $saved = EmailTemplate::forKey($key);
             $before = $saved?->options;
             $probe = $saved ?? new EmailTemplate(['key' => $key]);
@@ -133,7 +134,7 @@ class EmailTemplateWriter
             $probe->options = $before;
 
             if ($foreign) {
-                throw ValidationException::withMessages(['cc' => trans('admin/settings/general.emails_foreign_recipient', ['addresses' => implode(', ', $foreign)])]);
+                throw ValidationException::withMessages(['cc' => self::refusedMessage($entry, $foreign)]);
             }
         }
 
@@ -182,8 +183,29 @@ class EmailTemplateWriter
     }
 
     /**
+     * Whether only some addresses may receive this email.
+     *
+     * @param  array<string, mixed>  $entry
+     */
+    public static function restrictsRecipients(array $entry): bool
+    {
+        return isset($entry['lessor']) || ($entry['internal_only'] ?? false);
+    }
+
+    /**
+     * @param  array<string, mixed>  $entry
+     * @param  array<int, string>  $addresses
+     */
+    public static function refusedMessage(array $entry, array $addresses): string
+    {
+        return trans('admin/settings/general.'.(($entry['internal_only'] ?? false)
+            ? 'emails_external_recipient'
+            : 'emails_foreign_recipient'), ['addresses' => implode(', ', $addresses)]);
+    }
+
+    /**
      * The outside addresses an email to a lessor would reach that are not that
-     * lessor's, given the recipients being saved (or, where none are, the
+     * lessor's, or any outside address on an internal-only email, given the recipients being saved (or, where none are, the
      * deployment defaults). No lessor resolvable means every outside address
      * is foreign.
      *
@@ -198,6 +220,10 @@ class EmailTemplateWriter
             explode(',', (string) ($lists['recipients'] ?? $defaults['recipients'] ?? '')),
             explode(',', (string) ($lists['cc'] ?? $defaults['cc'] ?? '')),
         );
+
+        if ($entry['internal_only'] ?? false) {
+            return app(LessorGuard::class)->externalRecipients($addresses);
+        }
 
         // Resolve the lessor as it will stand after this save.
         $lessor = null;

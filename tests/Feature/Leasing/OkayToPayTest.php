@@ -501,7 +501,7 @@ class OkayToPayTest extends TestCase
 
         $this->failTransport('relay refused the sender');
         $this->travel(49)->hours();
-        $this->artisan('snipeit:okay-to-pay')->assertSuccessful();
+        $this->artisan('snipeit:okay-to-pay')->assertFailed();
 
         $invoice = $this->invoice('INV-FAIL');
         $this->assertSame(OkayToPay::UNCERTAIN, $invoice->okp_status);
