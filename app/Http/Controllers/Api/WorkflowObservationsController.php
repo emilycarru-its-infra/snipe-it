@@ -190,8 +190,8 @@ class WorkflowObservationsController extends Controller
     {
         $this->authorize('view', Order::class);
 
-        $query = UserAgreement::query()->select([
-            ...AgreementObservationsTransformer::FIELDS, 'pdf_path', 'signed_pdf_path',
+        $query = UserAgreement::query()->with('checkoutAcceptance')->select([
+            ...AgreementObservationsTransformer::FIELDS, 'pdf_path', 'signed_pdf_path', 'checkout_acceptance_id',
         ]);
         $transformer = new AgreementObservationsTransformer;
 
